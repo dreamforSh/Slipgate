@@ -7,7 +7,7 @@ import UiBadge from "../../ui/UiBadge.vue";
 import UiIcon from "../../ui/UiIcon.vue";
 import UiSwitch from "../../ui/UiSwitch.vue";
 import { countryName } from "../../../lib/countries";
-import { formatRelative, healthLabel, healthTone } from "../../../lib/format";
+import { formatBytes, formatRelative, healthLabel, healthTone } from "../../../lib/format";
 import PlatformBadges from "./PlatformBadges.vue";
 import { nodeBindState, nodeCapLabel } from "./nodeFilters";
 
@@ -25,8 +25,11 @@ const props = defineProps<{
   now: number;
 }>();
 const emit = defineEmits<{
-  (e: "toggle" | "probe" | "accept-exit" | "toggle-hidden" | "edit-capacity" | "check-platforms"): void;
+  (e: "toggle" | "probe" | "accept-exit" | "toggle-hidden" | "edit-capacity" | "check-platforms" | "show-traffic"): void;
 }>();
+
+const trafficToday = computed(() => (props.node.traffic ? props.node.traffic.today.uploadBytes + props.node.traffic.today.downloadBytes : 0));
+const traffic30d = computed(() => (props.node.traffic ? props.node.traffic.last30d.uploadBytes + props.node.traffic.last30d.downloadBytes : 0));
 
 const { t } = useI18n();
 
@@ -141,6 +144,20 @@ const capacityTitle = computed(() => {
         </button>
       </div>
     </div>
+
+    <!-- Listener traffic (sampled, UTC days) -->
+    <button
+      v-if="node.traffic"
+      type="button"
+      class="mx-4 mt-2 flex min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-2xs text-fg-muted transition-colors hover:bg-accent/[0.06] hover:text-fg"
+      :title="t('clash.traffic.open')"
+      @click="emit('show-traffic')"
+    >
+      <UiIcon name="chart" :size="12" class="shrink-0 text-fg-subtle" />
+      <span class="truncate font-mono tabular-nums">
+        {{ t("clash.traffic.summary", { today: formatBytes(trafficToday), month: formatBytes(traffic30d) }) }}
+      </span>
+    </button>
 
     <!-- AI platforms through this exit -->
     <div class="mx-4 mb-3 mt-2.5 flex min-h-[1.25rem] items-center gap-1.5">

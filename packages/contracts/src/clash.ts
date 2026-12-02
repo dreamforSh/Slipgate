@@ -40,6 +40,26 @@ export const ClashRuntimeStatusSchema = z.object({
 });
 export type ClashRuntimeStatus = z.infer<typeof ClashRuntimeStatusSchema>;
 
+/**
+ * Traffic quota and expiry the provider reports for a subscription: the `subscription-userinfo`
+ * response header (`header`), or the info "nodes" in the feed such as "剩余流量：98.5 GB" (`node_name`).
+ * Kept from the last fetch that reported it.
+ */
+export const ClashSubscriptionUsageSchema = z.object({
+  source: z.enum(["header", "node_name"]),
+  /** Bytes used so far (from info nodes only the total used, counted as download). */
+  uploadBytes: z.number().int().nonnegative(),
+  downloadBytes: z.number().int().nonnegative(),
+  /** Quota; 0 = not reported. */
+  totalBytes: z.number().int().nonnegative(),
+  /** What is left; -1 = not reported. */
+  remainingBytes: z.number().int().min(-1),
+  /** Absent = no expiry reported (or never expires). */
+  expireAt: z.string().optional(),
+  updatedAt: z.string(),
+});
+export type ClashSubscriptionUsage = z.infer<typeof ClashSubscriptionUsageSchema>;
+
 export const ClashSubscriptionSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -52,8 +72,36 @@ export const ClashSubscriptionSchema = z.object({
   lastSyncStatus: z.string(),
   lastNodeCount: z.number().int().nonnegative(),
   createdAt: z.string(),
+  usage: ClashSubscriptionUsageSchema.optional(),
 });
 export type ClashSubscription = z.infer<typeof ClashSubscriptionSchema>;
+
+/* Node traffic (listener bytes sampled from mihomo, summed per UTC day). */
+
+export const ClashTrafficCounterSchema = z.object({
+  uploadBytes: z.number().int().nonnegative(),
+  downloadBytes: z.number().int().nonnegative(),
+});
+export type ClashTrafficCounter = z.infer<typeof ClashTrafficCounterSchema>;
+
+/** A node's traffic for the current UTC day and the 7 / 30 days ending with it. */
+export const ClashNodeTrafficSchema = z.object({
+  today: ClashTrafficCounterSchema,
+  last7d: ClashTrafficCounterSchema,
+  last30d: ClashTrafficCounterSchema,
+});
+export type ClashNodeTraffic = z.infer<typeof ClashNodeTrafficSchema>;
+
+/** Most days GET /api/v1/admin/clash/nodes/:id/traffic?days= returns. */
+export const CLASH_TRAFFIC_MAX_DAYS = 90;
+
+/** GET /api/v1/admin/clash/nodes/:id/traffic: one entry per UTC day, oldest first, zeros included. */
+export const ClashNodeTrafficHistorySchema = z.object({
+  nodeId: z.string().min(1),
+  days: z.array(ClashTrafficCounterSchema.extend({ date: z.string() })),
+  totals: ClashNodeTrafficSchema,
+});
+export type ClashNodeTrafficHistory = z.infer<typeof ClashNodeTrafficHistorySchema>;
 
 export const CreateClashSubscriptionRequestSchema = z.object({
   id: z.string().trim().min(1).optional(),
@@ -168,6 +216,30 @@ export const ClashPlatformCheckOutcomeSchema = z.object({
   skipped: z.string().optional(),
 });
 export type ClashPlatformCheckOutcome = z.infer<typeof ClashPlatformCheckOutcomeSchema>;
+
+/**
+ * 409 refusal when a node would carry traffic on an exit IP against the exit rules, e.g. accepting
+ * a drifted exit (POST /api/v1/admin/clash/nodes/:id/confirm-drift). The node stays paused.
+ * - `exit_reserved`: another account's VM slot holds that IP; `accountIds` are the node's accounts
+ *   (or its own VM slot account) that may not share it, `holderAccountId` the slot's account.
+ * - `exit_shared`: the node is the VM slot exit of `holderAccountId`, and `accountIds` already use the IP.
+ * - `exit_capacity_exceeded`: `occupied` primary accounts would exceed `limit`, the smallest cap among
+ *   the nodes sharing the IP (`limitNodeId`); `accountIds` are all of them.
+ */
+export const CLASH_EXIT_CONFLICT_REASONS = ["exit_reserved", "exit_shared", "exit_capacity_exceeded"] as const;
+export const ClashExitConflictSchema = z.object({
+  error: z.literal("exit_conflict"),
+  reason: z.enum(CLASH_EXIT_CONFLICT_REASONS),
+  nodeId: z.string(),
+  exitIp: z.string(),
+  accountIds: z.array(z.string()),
+  holderAccountId: z.string().optional(),
+  occupied: z.number().int().optional(),
+  limit: z.number().int().optional(),
+  limitNodeId: z.string().optional(),
+  message: z.string(),
+});
+export type ClashExitConflict = z.infer<typeof ClashExitConflictSchema>;
 
 const Uint16ArraySchema = z.array(z.number().int().min(0).max(65535)).max(256);
 const Uint8ArraySchema = z.array(z.number().int().min(0).max(255)).max(64);

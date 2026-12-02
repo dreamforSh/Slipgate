@@ -64,7 +64,7 @@ export default {
       showHidden: "显示隐藏节点（{n}）",
       onlyHidden: "只看隐藏",
       sort: "排序",
-      sorts: { recommended: "推荐", latency: "延迟", name: "名称", country: "地区", bound: "绑定数", probed: "最近探测" },
+      sorts: { recommended: "推荐", latency: "延迟", name: "名称", country: "地区", bound: "绑定数", traffic: "流量", probed: "最近探测" },
       asc: "升序",
       desc: "降序",
       count: "显示 {shown} / {total}",
@@ -167,6 +167,42 @@ export default {
       count: "{n} 个已隐藏",
       hiddenDone: "已隐藏 {n} 个节点",
       shownDone: "已取消隐藏 {n} 个节点",
+    },
+    /** Node traffic (sampled listener bytes, UTC days). */
+    traffic: {
+      title: "节点流量",
+      column: "流量（30 天）",
+      today: "今日",
+      last7d: "近 7 天",
+      last30d: "近 30 天",
+      download: "下载",
+      upload: "上传",
+      days: "{n} 天",
+      summary: "今日 {today} · 30 天 {month}",
+      todayShort: "今日 {bytes}",
+      todayHint: "今日流量 {bytes}",
+      subscriptionNodes: "节点 30 天 {bytes}",
+      open: "查看流量明细",
+      empty: "这段时间没有流量",
+      loadFailed: "加载流量失败",
+      note: "按 UTC 日期统计；每 5 秒对节点连接采样，持续不足 5 秒的连接可能漏计。",
+    },
+    /** Provider-reported subscription traffic and expiry. */
+    usage: {
+      title: "订阅流量",
+      column: "流量 / 到期",
+      used: "已用 {used} / {total}",
+      usedNoTotal: "已用 {used}",
+      remaining: "剩余 {bytes}",
+      noData: "订阅未提供流量信息",
+      noDataHint: "订阅响应头里没有 subscription-userinfo，订阅里也没有“剩余流量 / 到期时间”信息节点；刷新订阅后会再读取一次",
+      expire: "到期 {date}",
+      expiresIn: "{days} 天后到期",
+      expiresToday: "今天到期",
+      expired: "已过期 {days} 天",
+      noExpire: "未提供到期日",
+      fromHeader: "来自订阅响应头 subscription-userinfo，更新于 {time}",
+      fromNodes: "来自订阅里的信息节点，更新于 {time}",
     },
     nodes: {
       empty: "还没有节点",
@@ -303,6 +339,15 @@ export default {
       edge_auto: "Edge",
       randomized: "随机",
       claude_cli: "Claude CLI（经典）",
+    },
+    exitConflict: {
+      reserved:
+        "新出口 {ip} 已被账号 {holder} 的 VM 槽位独占，本节点上的 {accounts} 不能共用这个出口。请先把它们换到其他出口，再确认新出口。",
+      shared:
+        "本节点是账号 {holder} 的 VM 槽位独占出口，但新出口 {ip} 上已有 {accounts}。请先把这些账号换到其他出口，再确认新出口。",
+      capacity:
+        "确认后新出口 {ip} 上会有 {occupied} 个账号，超过上限 {limit}（按共用该 IP 的节点中最小的容量计）。请先调大这些节点的容量或换走部分账号，再确认新出口。",
+      more: "{list} 等 {count} 个账号",
     },
     toast: {
       loadFailed: "加载代理池失败",

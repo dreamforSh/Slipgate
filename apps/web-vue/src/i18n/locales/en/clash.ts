@@ -65,7 +65,7 @@ const en: typeof zh = {
       showHidden: "Show hidden nodes ({n})",
       onlyHidden: "Hidden only",
       sort: "Sort",
-      sorts: { recommended: "Recommended", latency: "Latency", name: "Name", country: "Country", bound: "Bound accounts", probed: "Last probed" },
+      sorts: { recommended: "Recommended", latency: "Latency", name: "Name", country: "Country", bound: "Bound accounts", traffic: "Traffic", probed: "Last probed" },
       asc: "Ascending",
       desc: "Descending",
       count: "{shown} / {total} shown",
@@ -168,6 +168,42 @@ const en: typeof zh = {
       count: "{n} hidden",
       hiddenDone: "Hid {n} nodes",
       shownDone: "Unhid {n} nodes",
+    },
+    /** Node traffic (sampled listener bytes, UTC days). */
+    traffic: {
+      title: "Node traffic",
+      column: "Traffic (30 days)",
+      today: "Today",
+      last7d: "Last 7 days",
+      last30d: "Last 30 days",
+      download: "Download",
+      upload: "Upload",
+      days: "{n} days",
+      summary: "Today {today} · 30 days {month}",
+      todayShort: "Today {bytes}",
+      todayHint: "Traffic today {bytes}",
+      subscriptionNodes: "Nodes, 30 days: {bytes}",
+      open: "Show traffic details",
+      empty: "No traffic in this period",
+      loadFailed: "Could not load traffic",
+      note: "Counted per UTC day; node connections are sampled every 5 seconds, so connections shorter than that may be missed.",
+    },
+    /** Provider-reported subscription traffic and expiry. */
+    usage: {
+      title: "Subscription traffic",
+      column: "Traffic / expiry",
+      used: "{used} of {total} used",
+      usedNoTotal: "{used} used",
+      remaining: "{bytes} left",
+      noData: "The subscription reports no traffic",
+      noDataHint: "No subscription-userinfo header and no \"traffic left / expiry\" info nodes in the feed; refreshing the subscription reads them again",
+      expire: "Expires {date}",
+      expiresIn: "in {days} days",
+      expiresToday: "expires today",
+      expired: "expired {days} days ago",
+      noExpire: "No expiry reported",
+      fromHeader: "From the subscription-userinfo response header, updated {time}",
+      fromNodes: "From info nodes in the feed, updated {time}",
     },
     nodes: {
       empty: "No nodes yet",
@@ -304,6 +340,15 @@ const en: typeof zh = {
       edge_auto: "Edge",
       randomized: "Randomized",
       claude_cli: "Claude CLI (classic)",
+    },
+    exitConflict: {
+      reserved:
+        "The new exit {ip} is held by the VM slot of account {holder}, so {accounts} on this node cannot share it. Move them to another exit, then accept the new exit.",
+      shared:
+        "This node is the dedicated exit of the VM slot of account {holder}, but the new exit {ip} already serves {accounts}. Move those accounts to another exit, then accept the new exit.",
+      capacity:
+        "Accepting would put {occupied} accounts on the new exit {ip}, above its cap of {limit} (the smallest cap among the nodes sharing that IP). Raise those nodes' capacity or move some accounts, then accept the new exit.",
+      more: "{list} and {rest} more",
     },
     toast: {
       loadFailed: "Failed to load the proxy pool",

@@ -17,6 +17,7 @@ import { isStaticIpSubscription } from "@slipgate/contracts";
 import ClashNodeCard from "../../components/admin/clash/ClashNodeCard.vue";
 import NodeCapacityModal from "../../components/admin/clash/NodeCapacityModal.vue";
 import NodeFilterBar from "../../components/admin/clash/NodeFilterBar.vue";
+import { exitConflictText, parseExitConflict } from "../../components/admin/clash/exitConflict";
 import PlatformBadges from "../../components/admin/clash/PlatformBadges.vue";
 import {
   EMPTY_NODE_FILTER,
@@ -31,6 +32,9 @@ import {
   type NodeSortKey,
 } from "../../components/admin/clash/nodeFilters";
 import CountryFlag from "../../components/ui/CountryFlag.vue";
+import NodeTrafficModal from "../../components/admin/clash/NodeTrafficModal.vue";
+import SubscriptionUsage from "../../components/admin/clash/SubscriptionUsage.vue";
+import { formatBytes } from "../../lib/format";
 import ClashSubscriptionCard from "../../components/admin/clash/ClashSubscriptionCard.vue";
 import ConfirmButton from "../../components/ui/ConfirmButton.vue";
 import EmptyState from "../../components/ui/EmptyState.vue";
@@ -51,7 +55,7 @@ import { healthLabel, healthTone } from "../../lib/format";
 import { useAuthStore } from "../../stores/auth";
 import UiSelect from "../../components/ui/UiSelect.vue";
 
-const { t, te } = useI18n();
+const { t, te, locale } = useI18n();
 const auth = useAuthStore();
 
 interface ClashOverviewPayload {
@@ -261,6 +265,19 @@ function setNodesHidden(ids: string[], hidden: boolean) {
   return updateNodes(ids, { hidden }, hidden ? t("clash.hidden.hiddenDone", { n: ids.length }) : t("clash.hidden.shownDone", { n: ids.length }));
 }
 
+/* ---------------- Node traffic ---------------- */
+
+const trafficOpen = ref(false);
+const trafficNode = ref<ClashExitNode | null>(null);
+function openTraffic(node: ClashExitNode) {
+  trafficNode.value = node;
+  trafficOpen.value = true;
+}
+/** Today's (UTC) listener traffic over all Clash exits. */
+const trafficToday = computed(() =>
+  clashNodes.value.reduce((sum, n) => sum + (n.traffic ? n.traffic.today.uploadBytes + n.traffic.today.downloadBytes : 0), 0),
+);
+
 /* ---------------- Capacity ---------------- */
 
 const capacityOpen = ref(false);
@@ -466,6 +483,8 @@ async function readError(res: Response, fallback: string): Promise<string> {
       field?: string;
       group?: number;
     };
+    const conflict = parseExitConflict(data);
+    if (conflict) return exitConflictText(conflict, t, locale.value, (id) => accountNameById.value.get(id));
     const base = data.message ?? data.error ?? fallback;
     if (data.reason) {
       const fieldInfo = data.field ? ` (${data.field})` : "";
@@ -821,7 +840,13 @@ onMounted(() => {
     </PageHeader>
 
     <div class="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
-      <StatCard :label="t('clash.stats.listeners')" :value="runtime?.activeListeners ?? 0" icon="plug" tone="accent" />
+      <StatCard
+        :label="t('clash.stats.listeners')"
+        :value="runtime?.activeListeners ?? 0"
+        icon="plug"
+        tone="accent"
+        :hint="t('clash.traffic.todayHint', { bytes: formatBytes(trafficToday) })"
+      />
       <StatCard :label="t('clash.stats.healthy')" :value="`${healthyCount} / ${clashNodes.length}`" icon="radar" tone="success" />
       <StatCard
         :label="t('clash.stats.exitChanged')"
@@ -964,6 +989,7 @@ onMounted(() => {
             @toggle-hidden="toggleNodeHidden(n)"
             @edit-capacity="openCapacity([n])"
             @check-platforms="checkPlatforms([n.nodeId])"
+            @show-traffic="openTraffic(n)"
           />
         </div>
         <div v-else class="table-wrap">
@@ -985,6 +1011,7 @@ onMounted(() => {
                 <th>{{ t("clash.nodes.columns.exitIp") }}</th>
                 <th>{{ t("clash.nodes.columns.latency") }}</th>
                 <th>{{ t("clash.nodes.columns.platforms") }}</th>
+                <th>{{ t("clash.traffic.column") }}</th>
                 <th>{{ t("clash.nodes.columns.bound") }}</th>
                 <th>{{ t("clash.nodes.columns.enabled") }}</th>
                 <th class="text-right">{{ t("common.actions") }}</th>
@@ -1030,6 +1057,21 @@ onMounted(() => {
                 </td>
                 <td class="whitespace-nowrap">
                   <PlatformBadges :node="n" compact :now="now" class="flex-nowrap" />
+                </td>
+                <td class="whitespace-nowrap">
+                  <button
+                    v-if="n.traffic"
+                    type="button"
+                    class="rounded px-1 text-left font-mono text-xs tabular-nums text-fg hover:bg-accent/[0.06]"
+                    :title="t('clash.traffic.open')"
+                    @click="openTraffic(n)"
+                  >
+                    {{ formatBytes(n.traffic.last30d.uploadBytes + n.traffic.last30d.downloadBytes) }}
+                    <span class="block text-2xs text-fg-subtle">
+                      {{ t("clash.traffic.todayShort", { bytes: formatBytes(n.traffic.today.uploadBytes + n.traffic.today.downloadBytes) }) }}
+                    </span>
+                  </button>
+                  <span v-else class="text-xs text-fg-subtle">-</span>
                 </td>
                 <td class="whitespace-nowrap">
                   <button
@@ -1132,6 +1174,7 @@ onMounted(() => {
                 <th>{{ t("clash.subscriptions.columns.name") }}</th>
                 <th>{{ t("clash.subscriptions.columns.source") }}</th>
                 <th>{{ t("clash.subscriptions.columns.syncStatus") }}</th>
+                <th class="min-w-[14rem]">{{ t("clash.usage.column") }}</th>
                 <th class="text-right">{{ t("clash.subscriptions.columns.nodes") }}</th>
                 <th class="text-right">{{ t("common.actions") }}</th>
               </tr>
@@ -1145,6 +1188,7 @@ onMounted(() => {
                     {{ syncStatusLabel(sub.lastSyncStatus) }}
                   </UiBadge>
                 </td>
+                <td class="max-w-[18rem]"><SubscriptionUsage :usage="sub.usage" :now="now" compact /></td>
                 <td class="text-right font-mono text-xs tabular-nums">{{ sub.lastNodeCount }}</td>
                 <td class="text-right">
                   <div class="inline-flex gap-1">
@@ -1362,6 +1406,9 @@ onMounted(() => {
         </div>
       </div>
     </div>
+
+    <!-- Node traffic detail -->
+    <NodeTrafficModal v-model:open="trafficOpen" :node="trafficNode" />
 
     <!-- Node account capacity -->
     <NodeCapacityModal

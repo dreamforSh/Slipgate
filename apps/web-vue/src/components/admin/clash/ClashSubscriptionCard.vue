@@ -7,8 +7,9 @@ import CountryFlag from "../../ui/CountryFlag.vue";
 import UiBadge from "../../ui/UiBadge.vue";
 import UiIcon from "../../ui/UiIcon.vue";
 import { countryName } from "../../../lib/countries";
-import { formatRelative, healthTone } from "../../../lib/format";
+import { formatBytes, formatRelative, healthTone } from "../../../lib/format";
 import { nodeCountries } from "./nodeFilters";
+import SubscriptionUsage from "./SubscriptionUsage.vue";
 
 /** One Clash subscription as a card: source, sync state, node health split, refresh/delete. */
 const props = defineProps<{
@@ -46,6 +47,10 @@ const healthyPct = computed(() => (total.value ? Math.round((healthy.value / tot
 const MAX_FLAGS = 7;
 const countries = computed(() => nodeCountries(props.nodes));
 const hiddenCount = computed(() => props.nodes.filter((n) => n.hidden).length);
+/** What the subscription's exits carried over the last 30 UTC days (sampled listener traffic). */
+const nodeTraffic30d = computed(() =>
+  props.nodes.reduce((sum, n) => sum + (n.traffic ? n.traffic.last30d.uploadBytes + n.traffic.last30d.downloadBytes : 0), 0),
+);
 </script>
 
 <template>
@@ -89,6 +94,17 @@ const hiddenCount = computed(() => props.nodes.filter((n) => n.hidden).length);
       <div class="mt-1 h-1.5 overflow-hidden rounded-full bg-surface-2" role="presentation">
         <div class="h-full rounded-full bg-success transition-[width] duration-300" :style="{ width: `${healthyPct}%` }" />
       </div>
+    </div>
+
+    <!-- Provider-reported traffic and expiry -->
+    <div class="mx-4 mt-3 rounded-lg border border-line/70 px-3 py-2">
+      <div class="mb-1 flex items-center justify-between text-2xs text-fg-subtle">
+        <span>{{ t("clash.usage.title") }}</span>
+        <span v-if="nodeTraffic30d > 0" class="font-mono tabular-nums" :title="t('clash.traffic.note')">
+          {{ t("clash.traffic.subscriptionNodes", { bytes: formatBytes(nodeTraffic30d) }) }}
+        </span>
+      </div>
+      <SubscriptionUsage :usage="sub.usage" :now="now" />
     </div>
 
     <!-- Exit countries of its nodes -->

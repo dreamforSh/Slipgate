@@ -34,6 +34,7 @@ import { usePersistentState } from "../../composables/usePersistentState";
 import { formatDateShort, healthLabel, healthTone, type Tone } from "../../lib/format";
 import { useAuthStore } from "../../stores/auth";
 import { NODE_BIND_FILTERS, nodeBindState, nodeCapLabel, type NodeBindFilter } from "../../components/admin/clash/nodeFilters";
+import { exitConflictText, parseExitConflict } from "../../components/admin/clash/exitConflict";
 import CountryFlag from "../../components/ui/CountryFlag.vue";
 import UiSelect from "../../components/ui/UiSelect.vue";
 
@@ -42,7 +43,7 @@ import UiSelect from "../../components/ui/UiSelect.vue";
  * joins the exit pool as a single-node inline subscription (`ip-*`), so it gets a mihomo
  * listener, exit-IP probing and account binding like any Clash exit and stays fail-closed.
  */
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const auth = useAuthStore();
 
 interface OverviewPayload {
@@ -98,6 +99,10 @@ const now = useNow();
 
 async function readError(res: Response, fallback: string): Promise<string> {
   const data = (await res.json().catch(() => ({}))) as { message?: string; error?: string };
+  const conflict = parseExitConflict(data);
+  if (conflict) {
+    return exitConflictText(conflict, t, locale.value, (id) => accounts.value.find((a) => a.id === id)?.name);
+  }
   return data.message ?? data.error ?? fallback;
 }
 
@@ -255,8 +260,9 @@ async function toggleEnabled(row: IpRow) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled: row.node.enabled === false }),
     });
-    if (!res.ok) errorMessage.value = await readError(res, t("clash.ips.toast.toggleFailed"));
-    await load();
+    const failure = res.ok ? null : await readError(res, t("clash.ips.toast.toggleFailed"));
+    await load(); // load() clears the banner, so report the failure after it
+    if (failure) errorMessage.value = failure;
   } finally {
     busy.value = false;
   }
@@ -267,8 +273,9 @@ async function confirmDrift(row: IpRow) {
   busy.value = true;
   try {
     const res = await auth.apiFetch(`/api/v1/admin/clash/nodes/${encodeURIComponent(row.node.nodeId)}/confirm-drift`, { method: "POST" });
-    if (!res.ok) errorMessage.value = await readError(res, t("clash.ips.toast.acceptFailed"));
+    const failure = res.ok ? null : await readError(res, t("clash.ips.toast.acceptFailed"));
     await load();
+    if (failure) errorMessage.value = failure;
   } finally {
     busy.value = false;
   }
@@ -282,8 +289,9 @@ async function resync(row: IpRow) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ force: true }),
     });
-    if (!res.ok) errorMessage.value = await readError(res, t("clash.ips.toast.syncFailed"));
+    const failure = res.ok ? null : await readError(res, t("clash.ips.toast.syncFailed"));
     await load();
+    if (failure) errorMessage.value = failure;
   } finally {
     busy.value = false;
   }

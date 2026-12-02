@@ -37,6 +37,40 @@ type Subscription struct {
 	LastSyncStatus string     `json:"lastSyncStatus"`
 	LastNodeCount  int        `json:"lastNodeCount"`
 	CreatedAt      time.Time  `json:"createdAt"`
+	// Usage is the provider-reported traffic and expiry, kept from the last fetch that reported
+	// it (nil until one did). Never mutate it in place: assign a fresh value.
+	Usage *SubscriptionUsage `json:"usage,omitempty"`
+}
+
+func cloneSubscription(s Subscription) Subscription {
+	s.LastSyncAt = cloneTime(s.LastSyncAt)
+	s.Usage = s.Usage.clone()
+	return s
+}
+
+// TrafficCounter is upload / download bytes over some period.
+type TrafficCounter struct {
+	UploadBytes   int64 `json:"uploadBytes"`
+	DownloadBytes int64 `json:"downloadBytes"`
+}
+
+func (t *TrafficCounter) add(up, down int64) {
+	t.UploadBytes += up
+	t.DownloadBytes += down
+}
+
+// NodeTraffic sums a node's traffic over the current UTC day, the last 7 and the last 30 days.
+type NodeTraffic struct {
+	Today   TrafficCounter `json:"today"`
+	Last7d  TrafficCounter `json:"last7d"`
+	Last30d TrafficCounter `json:"last30d"`
+}
+
+// DailyTraffic is one node's traffic on one UTC day (YYYY-MM-DD).
+type DailyTraffic struct {
+	Date          string `json:"date"`
+	UploadBytes   int64  `json:"uploadBytes"`
+	DownloadBytes int64  `json:"downloadBytes"`
 }
 
 // NetStore persists net.* schema entities exclusively owned by slipgate-net (Go).
@@ -64,7 +98,19 @@ type NetStore interface {
 	UpsertBinding(ctx context.Context, b AccountBindingRecord) error
 	DeleteBinding(ctx context.Context, accountID string) error
 	AddDailyTraffic(ctx context.Context, nodeID string, statDate time.Time, upDelta, downDelta int64) error
+	// TrafficTotals sums each node's daily traffic for the UTC day of today, the 7 and the 30
+	// days ending with it.
+	TrafficTotals(ctx context.Context, today time.Time) (map[string]NodeTraffic, error)
+	// NodeTrafficDaily lists a node's daily traffic from..to (UTC days, inclusive), oldest
+	// first; days without traffic are left out.
+	NodeTrafficDaily(ctx context.Context, nodeID string, from, to time.Time) ([]DailyTraffic, error)
 	Close() error
+}
+
+// trafficWindows returns the first UTC day of the 7- and 30-day windows ending with today.
+func trafficWindows(today time.Time) (day, from7, from30 string) {
+	t := today.UTC()
+	return t.Format("2006-01-02"), t.AddDate(0, 0, -6).Format("2006-01-02"), t.AddDate(0, 0, -29).Format("2006-01-02")
 }
 
 // -----------------------------------------------------------------------------
@@ -138,7 +184,7 @@ func (m *MemoryNetStore) ListSubscriptions(context.Context) ([]Subscription, err
 	defer m.mu.RUnlock()
 	out := make([]Subscription, 0, len(m.subs))
 	for _, s := range m.subs {
-		out = append(out, s)
+		out = append(out, cloneSubscription(s))
 	}
 	slices.SortFunc(out, func(a, b Subscription) int {
 		return strings.Compare(a.CreatedAt.Format(time.RFC3339Nano), b.CreatedAt.Format(time.RFC3339Nano))
@@ -153,7 +199,7 @@ func (m *MemoryNetStore) GetSubscription(_ context.Context, subID string) (Subsc
 	if !ok {
 		return Subscription{}, ErrSubscriptionNotFound
 	}
-	return s, nil
+	return cloneSubscription(s), nil
 }
 
 func (m *MemoryNetStore) UpsertSubscription(_ context.Context, sub Subscription) error {
@@ -167,7 +213,7 @@ func (m *MemoryNetStore) UpsertSubscription(_ context.Context, sub Subscription)
 	if sub.CreatedAt.IsZero() {
 		sub.CreatedAt = time.Now().UTC()
 	}
-	m.subs[sub.ID] = sub
+	m.subs[sub.ID] = cloneSubscription(sub)
 	return nil
 }
 
@@ -348,6 +394,45 @@ func (m *MemoryNetStore) AddDailyTraffic(_ context.Context, nodeID string, statD
 	return nil
 }
 
+func (m *MemoryNetStore) TrafficTotals(_ context.Context, today time.Time) (map[string]NodeTraffic, error) {
+	day, from7, from30 := trafficWindows(today)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]NodeTraffic)
+	for key, v := range m.traffic {
+		nodeID, date, ok := strings.Cut(key, "|")
+		if !ok || date < from30 || date > day {
+			continue
+		}
+		t := out[nodeID]
+		t.Last30d.add(v[0], v[1])
+		if date >= from7 {
+			t.Last7d.add(v[0], v[1])
+		}
+		if date == day {
+			t.Today.add(v[0], v[1])
+		}
+		out[nodeID] = t
+	}
+	return out, nil
+}
+
+func (m *MemoryNetStore) NodeTrafficDaily(_ context.Context, nodeID string, from, to time.Time) ([]DailyTraffic, error) {
+	lo, hi := from.UTC().Format("2006-01-02"), to.UTC().Format("2006-01-02")
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []DailyTraffic
+	for key, v := range m.traffic {
+		id, date, ok := strings.Cut(key, "|")
+		if !ok || id != nodeID || date < lo || date > hi {
+			continue
+		}
+		out = append(out, DailyTraffic{Date: date, UploadBytes: v[0], DownloadBytes: v[1]})
+	}
+	slices.SortFunc(out, func(a, b DailyTraffic) int { return strings.Compare(a.Date, b.Date) })
+	return out, nil
+}
+
 // -----------------------------------------------------------------------------
 // PostgreSQL Store (Single-Writer net.* Schema)
 // -----------------------------------------------------------------------------
@@ -405,6 +490,10 @@ CREATE TABLE IF NOT EXISTS net.clash_subscriptions (
 
 ALTER TABLE net.clash_subscriptions
     ADD COLUMN IF NOT EXISTS source_kind TEXT NOT NULL DEFAULT 'url';
+
+-- migrations/net/0008_clash_subscription_usage.sql
+ALTER TABLE net.clash_subscriptions
+    ADD COLUMN IF NOT EXISTS usage_info JSONB;
 
 CREATE TABLE IF NOT EXISTS net.clash_nodes (
     id                  TEXT PRIMARY KEY,
@@ -519,10 +608,42 @@ CREATE TABLE IF NOT EXISTS net.node_traffic_daily (
 	return nil
 }
 
+const subscriptionColumns = `id, name, source_url_enc, source_kind, user_agent, exclude_regex, enabled,
+		       last_sync_at, last_sync_status, last_node_count, created_at, usage_info`
+
+// scanSubscription reads one subscriptionColumns row (decrypting the source).
+func (p *PostgresNetStore) scanSubscription(scan func(dest ...any) error) (Subscription, error) {
+	var (
+		s          Subscription
+		encSource  []byte
+		lastSyncAt sql.NullTime
+		usageJSON  []byte
+	)
+	if err := scan(
+		&s.ID, &s.Name, &encSource, &s.SourceKind, &s.UserAgent, &s.ExcludeRegex, &s.Enabled,
+		&lastSyncAt, &s.LastSyncStatus, &s.LastNodeCount, &s.CreatedAt, &usageJSON,
+	); err != nil {
+		return Subscription{}, err
+	}
+	if lastSyncAt.Valid {
+		t := lastSyncAt.Time.UTC()
+		s.LastSyncAt = &t
+	}
+	if plain, decErr := p.vault.decrypt(encSource); decErr == nil {
+		s.SourceURL = string(plain)
+	}
+	if len(usageJSON) > 0 && string(usageJSON) != "null" {
+		var usage SubscriptionUsage
+		if json.Unmarshal(usageJSON, &usage) == nil {
+			s.Usage = &usage
+		}
+	}
+	return s, nil
+}
+
 func (p *PostgresNetStore) ListSubscriptions(ctx context.Context) ([]Subscription, error) {
 	rows, err := p.db.QueryContext(ctx, `
-		SELECT id, name, source_url_enc, source_kind, user_agent, exclude_regex, enabled,
-		       last_sync_at, last_sync_status, last_node_count, created_at
+		SELECT `+subscriptionColumns+`
 		FROM net.clash_subscriptions
 		ORDER BY created_at ASC
 	`)
@@ -533,23 +654,9 @@ func (p *PostgresNetStore) ListSubscriptions(ctx context.Context) ([]Subscriptio
 
 	var out []Subscription
 	for rows.Next() {
-		var (
-			s          Subscription
-			encSource  []byte
-			lastSyncAt sql.NullTime
-		)
-		if err := rows.Scan(
-			&s.ID, &s.Name, &encSource, &s.SourceKind, &s.UserAgent, &s.ExcludeRegex, &s.Enabled,
-			&lastSyncAt, &s.LastSyncStatus, &s.LastNodeCount, &s.CreatedAt,
-		); err != nil {
+		s, err := p.scanSubscription(rows.Scan)
+		if err != nil {
 			return nil, err
-		}
-		if lastSyncAt.Valid {
-			t := lastSyncAt.Time.UTC()
-			s.LastSyncAt = &t
-		}
-		if plain, decErr := p.vault.decrypt(encSource); decErr == nil {
-			s.SourceURL = string(plain)
 		}
 		out = append(out, s)
 	}
@@ -557,31 +664,15 @@ func (p *PostgresNetStore) ListSubscriptions(ctx context.Context) ([]Subscriptio
 }
 
 func (p *PostgresNetStore) GetSubscription(ctx context.Context, subID string) (Subscription, error) {
-	var (
-		s          Subscription
-		encSource  []byte
-		lastSyncAt sql.NullTime
-	)
-	err := p.db.QueryRowContext(ctx, `
-		SELECT id, name, source_url_enc, source_kind, user_agent, exclude_regex, enabled,
-		       last_sync_at, last_sync_status, last_node_count, created_at
+	s, err := p.scanSubscription(p.db.QueryRowContext(ctx, `
+		SELECT `+subscriptionColumns+`
 		FROM net.clash_subscriptions WHERE id = $1
-	`, subID).Scan(
-		&s.ID, &s.Name, &encSource, &s.SourceKind, &s.UserAgent, &s.ExcludeRegex, &s.Enabled,
-		&lastSyncAt, &s.LastSyncStatus, &s.LastNodeCount, &s.CreatedAt,
-	)
+	`, subID).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Subscription{}, ErrSubscriptionNotFound
 	}
 	if err != nil {
 		return Subscription{}, err
-	}
-	if lastSyncAt.Valid {
-		t := lastSyncAt.Time.UTC()
-		s.LastSyncAt = &t
-	}
-	if plain, decErr := p.vault.decrypt(encSource); decErr == nil {
-		s.SourceURL = string(plain)
 	}
 	return s, nil
 }
@@ -599,11 +690,19 @@ func (p *PostgresNetStore) UpsertSubscription(ctx context.Context, sub Subscript
 	if sub.LastSyncAt != nil {
 		lastSync = *sub.LastSyncAt
 	}
+	var usageArg any
+	if sub.Usage != nil {
+		raw, err := json.Marshal(sub.Usage)
+		if err != nil {
+			return err
+		}
+		usageArg = string(raw)
+	}
 	_, err = p.db.ExecContext(ctx, `
 		INSERT INTO net.clash_subscriptions (
 			id, name, source_url_enc, source_kind, user_agent, exclude_regex, enabled,
-			last_sync_at, last_sync_status, last_node_count, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+			last_sync_at, last_sync_status, last_node_count, usage_info, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, NOW())
 		ON CONFLICT (id) DO UPDATE SET
 			name = EXCLUDED.name,
 			source_url_enc = EXCLUDED.source_url_enc,
@@ -614,8 +713,9 @@ func (p *PostgresNetStore) UpsertSubscription(ctx context.Context, sub Subscript
 			last_sync_at = EXCLUDED.last_sync_at,
 			last_sync_status = EXCLUDED.last_sync_status,
 			last_node_count = EXCLUDED.last_node_count,
+			usage_info = EXCLUDED.usage_info,
 			updated_at = NOW()
-	`, sub.ID, sub.Name, encSource, sourceKind, sub.UserAgent, sub.ExcludeRegex, sub.Enabled, lastSync, sub.LastSyncStatus, sub.LastNodeCount)
+	`, sub.ID, sub.Name, encSource, sourceKind, sub.UserAgent, sub.ExcludeRegex, sub.Enabled, lastSync, sub.LastSyncStatus, sub.LastNodeCount, usageArg)
 	return err
 }
 
@@ -1062,6 +1162,64 @@ func (p *PostgresNetStore) AddDailyTraffic(ctx context.Context, nodeID string, s
 			download_bytes = net.node_traffic_daily.download_bytes + EXCLUDED.download_bytes
 	`, nodeID, statDate.UTC().Format("2006-01-02"), upDelta, downDelta)
 	return err
+}
+
+func (p *PostgresNetStore) TrafficTotals(ctx context.Context, today time.Time) (map[string]NodeTraffic, error) {
+	day, from7, from30 := trafficWindows(today)
+	rows, err := p.db.QueryContext(ctx, `
+		SELECT node_id,
+		       COALESCE(SUM(upload_bytes) FILTER (WHERE stat_date = $1::date), 0),
+		       COALESCE(SUM(download_bytes) FILTER (WHERE stat_date = $1::date), 0),
+		       COALESCE(SUM(upload_bytes) FILTER (WHERE stat_date >= $2::date), 0),
+		       COALESCE(SUM(download_bytes) FILTER (WHERE stat_date >= $2::date), 0),
+		       COALESCE(SUM(upload_bytes), 0),
+		       COALESCE(SUM(download_bytes), 0)
+		FROM net.node_traffic_daily
+		WHERE stat_date >= $3::date AND stat_date <= $1::date
+		GROUP BY node_id
+	`, day, from7, from30)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]NodeTraffic)
+	for rows.Next() {
+		var (
+			nodeID string
+			t      NodeTraffic
+		)
+		if err := rows.Scan(&nodeID,
+			&t.Today.UploadBytes, &t.Today.DownloadBytes,
+			&t.Last7d.UploadBytes, &t.Last7d.DownloadBytes,
+			&t.Last30d.UploadBytes, &t.Last30d.DownloadBytes,
+		); err != nil {
+			return nil, err
+		}
+		out[nodeID] = t
+	}
+	return out, rows.Err()
+}
+
+func (p *PostgresNetStore) NodeTrafficDaily(ctx context.Context, nodeID string, from, to time.Time) ([]DailyTraffic, error) {
+	rows, err := p.db.QueryContext(ctx, `
+		SELECT to_char(stat_date, 'YYYY-MM-DD'), upload_bytes, download_bytes
+		FROM net.node_traffic_daily
+		WHERE node_id = $1 AND stat_date >= $2::date AND stat_date <= $3::date
+		ORDER BY stat_date ASC
+	`, nodeID, from.UTC().Format("2006-01-02"), to.UTC().Format("2006-01-02"))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DailyTraffic
+	for rows.Next() {
+		var d DailyTraffic
+		if err := rows.Scan(&d.Date, &d.UploadBytes, &d.DownloadBytes); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
 }
 
 func nullInet(s string) sql.NullString {

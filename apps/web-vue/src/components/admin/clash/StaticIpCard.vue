@@ -8,7 +8,7 @@ import UiBadge from "../../ui/UiBadge.vue";
 import UiIcon from "../../ui/UiIcon.vue";
 import UiSwitch from "../../ui/UiSwitch.vue";
 import { countryName } from "../../../lib/countries";
-import { formatDateShort, formatRelative, healthLabel, healthTone, type Tone } from "../../../lib/format";
+import { formatBytes, formatDateShort, formatRelative, healthLabel, healthTone, type Tone } from "../../../lib/format";
 import PlatformBadges from "./PlatformBadges.vue";
 import { nodeBindState, nodeCapLabel } from "./nodeFilters";
 
@@ -126,6 +126,17 @@ const healthDot = computed(() => {
         </button>
       </div>
       <PlatformBadges v-if="node?.platformChecks?.length" :node="node" :now="now" class="mt-2" />
+      <p v-if="node?.traffic" class="mt-1.5 flex items-center gap-1.5 text-2xs text-fg-muted" :title="t('clash.traffic.note')">
+        <UiIcon name="chart" :size="12" class="shrink-0 text-fg-subtle" />
+        <span class="truncate font-mono tabular-nums">
+          {{
+            t("clash.traffic.summary", {
+              today: formatBytes(node.traffic.today.uploadBytes + node.traffic.today.downloadBytes),
+              month: formatBytes(node.traffic.last30d.uploadBytes + node.traffic.last30d.downloadBytes),
+            })
+          }}
+        </span>
+      </p>
     </div>
 
     <!-- Bindings + actions -->

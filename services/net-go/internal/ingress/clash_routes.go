@@ -3,8 +3,10 @@ package ingress
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/dreamforSh/slipgate/services/net-go/internal/clashpool"
@@ -19,6 +21,7 @@ func (s *Server) registerClashInternalRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /internal/net/clash/subscriptions/{id}", s.handleDeleteClashSubscription)
 	mux.HandleFunc("POST /internal/net/clash/nodes/probe", s.handleProbeClashNodes)
 	mux.HandleFunc("POST /internal/net/clash/nodes/platform-check", s.handleCheckClashPlatforms)
+	mux.HandleFunc("GET /internal/net/clash/nodes/{id}/traffic", s.handleClashNodeTraffic)
 	mux.HandleFunc("POST /internal/net/clash/nodes/{id}/confirm-drift", s.handleConfirmClashDrift)
 	mux.HandleFunc("PATCH /internal/net/clash/nodes/{id}", s.handlePatchClashNode)
 	mux.HandleFunc("POST /internal/net/clash/bindings", s.handleBindAccountExit)
@@ -200,6 +203,34 @@ func (s *Server) handleCheckClashPlatforms(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+// handleClashNodeTraffic returns a node's daily traffic for the last ?days= UTC days (default 30,
+// 1..90; oldest first, zero days included) and its totals.
+func (s *Server) handleClashNodeTraffic(w http.ResponseWriter, r *http.Request) {
+	coord := s.requireClashCoordinator(w, r)
+	if coord == nil {
+		return
+	}
+	nodeID := r.PathValue("id")
+	days := 30
+	if raw := strings.TrimSpace(r.URL.Query().Get("days")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > clashpool.MaxTrafficHistoryDays {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":   "invalid_request",
+				"message": fmt.Sprintf("days must be 1..%d", clashpool.MaxTrafficHistoryDays),
+			})
+			return
+		}
+		days = n
+	}
+	history, totals, err := coord.NodeTrafficHistory(r.Context(), nodeID, days)
+	if err != nil {
+		writeClashError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"nodeId": nodeID, "days": history, "totals": totals})
 }
 
 // parseNodeCapacity maps the API capacity (null = pool default, 0 = unlimited, N = cap) to the
@@ -470,6 +501,27 @@ func writeClashError(w http.ResponseWriter, err error) {
 			payload["group"] = valErr.Group
 		}
 		writeJSON(w, http.StatusBadRequest, payload)
+		return
+	}
+	var conflict *clashpool.ExitConflictError
+	if errors.As(err, &conflict) {
+		payload := map[string]any{
+			"error":      "exit_conflict",
+			"reason":     conflict.Code(),
+			"nodeId":     conflict.NodeID,
+			"exitIp":     conflict.ExitIP,
+			"accountIds": append([]string{}, conflict.Accounts...),
+			"message":    conflict.Error(),
+		}
+		if conflict.Holder != "" {
+			payload["holderAccountId"] = conflict.Holder
+		}
+		if conflict.Limit > 0 {
+			payload["occupied"] = conflict.Occupied
+			payload["limit"] = conflict.Limit
+			payload["limitNodeId"] = conflict.LimitNodeID
+		}
+		writeJSON(w, http.StatusConflict, payload)
 		return
 	}
 	writeJSON(w, mapClashErrorStatus(err), map[string]any{

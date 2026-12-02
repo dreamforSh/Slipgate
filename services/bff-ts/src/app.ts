@@ -37,6 +37,8 @@ import {
   CreateAccountRequestSchema,
   CreateApiKeyRequestSchema,
   CreateClashSubscriptionRequestSchema,
+  ClashSubscriptionSchema,
+  CLASH_TRAFFIC_MAX_DAYS,
   CreateClusterNodeRequestSchema,
   CreateCompositeRouteRequestSchema,
   CreateGroupRequestSchema,
@@ -173,6 +175,54 @@ const AdminCreditUserSchema = z.object({
 });
 
 const SAMPLE_CHECKED_AT = new Date().toISOString();
+
+/** Standalone-mode daily traffic of a sample node: deterministic per node and UTC day. */
+function sampleTrafficDays(nodeId: string, days: number): { date: string; uploadBytes: number; downloadBytes: number }[] {
+  const seed = [...nodeId].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) >>> 0, 7);
+  const today = Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate());
+  return Array.from({ length: days }, (_, i) => {
+    const day = new Date(today - (days - 1 - i) * 86_400_000);
+    const r = ((seed ^ (day.getUTCDate() * 2654435761)) >>> 0) % 1000;
+    const download = Math.round(((seed % 7) + 1) * (r + 200) * 1_048_576 * 1.7);
+    return { date: day.toISOString().slice(0, 10), uploadBytes: Math.round(download / 9), downloadBytes: download };
+  });
+}
+
+function sampleTrafficTotals(nodeId: string) {
+  const days = sampleTrafficDays(nodeId, 30);
+  const sum = (list: typeof days) => ({
+    uploadBytes: list.reduce((s, d) => s + d.uploadBytes, 0),
+    downloadBytes: list.reduce((s, d) => s + d.downloadBytes, 0),
+  });
+  return { today: sum(days.slice(-1)), last7d: sum(days.slice(-7)), last30d: sum(days) };
+}
+
+/** Standalone-mode subscription with provider usage, owning the sample nodes. */
+const SAMPLE_CLASH_SUBSCRIPTIONS = [
+  ClashSubscriptionSchema.parse({
+    id: "sub-primary",
+    name: "Sample airport",
+    sourceKind: "url",
+    sourceUrl: "https://sub.example.com/link?token=sample",
+    userAgent: "clash.meta",
+    excludeRegex: "剩余流量|到期时间|官网",
+    enabled: true,
+    lastSyncAt: SAMPLE_CHECKED_AT,
+    lastSyncStatus: "standalone",
+    lastNodeCount: 4,
+    createdAt: SAMPLE_CHECKED_AT,
+    usage: {
+      source: "header",
+      uploadBytes: 12 * 1024 ** 3,
+      downloadBytes: 286 * 1024 ** 3,
+      totalBytes: 1024 ** 4,
+      remainingBytes: 1024 ** 4 - 298 * 1024 ** 3,
+      expireAt: new Date(Date.now() + 23 * 86_400_000).toISOString(),
+      updatedAt: SAMPLE_CHECKED_AT,
+    },
+  }),
+];
+
 /** Standalone-mode platform results: [platform, status, reason]. */
 function sampleChecks(exitIp: string, rows: [string, "available" | "restricted" | "unknown", string][]) {
   return rows.map(([platform, status, reason]) => ({ platform, status, reason, exitIp, checkedAt: SAMPLE_CHECKED_AT }));
@@ -280,6 +330,7 @@ const SAMPLE_CLASH_NODES: ClashExitNode[] = [
     ]),
   }),
 ];
+for (const node of SAMPLE_CLASH_NODES) node.traffic = sampleTrafficTotals(node.nodeId);
 
 const SAMPLE_VM_SLOTS: VmSlotSummary[] = [
   VmSlotSummarySchema.parse({
@@ -2428,7 +2479,7 @@ export function createBffApp(options: BffAppOptions = {}): Hono<AuthEnv> {
           activeProxies: 0,
           lastReconciledAtIso: null,
         },
-        subscriptions: [],
+        subscriptions: SAMPLE_CLASH_SUBSCRIPTIONS,
         nodes: SAMPLE_CLASH_NODES,
         bindings: [],
         profiles: STANDALONE_TLS_PROFILES,
@@ -2571,6 +2622,34 @@ export function createBffApp(options: BffAppOptions = {}): Hono<AuthEnv> {
         return c.json(forwarded.payload, forwarded.status);
       }
       return c.json({ results: [] });
+    } catch (err) {
+      return c.json(
+        {
+          error: "net_supervisor_unreachable",
+          message: err instanceof Error ? err.message : String(err),
+        },
+        502,
+      );
+    }
+  });
+
+  // A node's daily listener traffic (UTC days, oldest first) and its today / 7 / 30-day totals.
+  app.get("/api/v1/admin/clash/nodes/:id/traffic", async (c) => {
+    const rawDays = c.req.query("days");
+    const days = rawDays === undefined ? 30 : Number(rawDays);
+    if (!Number.isInteger(days) || days < 1 || days > CLASH_TRAFFIC_MAX_DAYS) {
+      return c.json({ error: "invalid_request", message: `days must be 1..${CLASH_TRAFFIC_MAX_DAYS}` }, 400);
+    }
+    const id = c.req.param("id");
+    try {
+      const forwarded = await forwardNetInternal(`/internal/net/clash/nodes/${encodeURIComponent(id)}/traffic?days=${days}`);
+      if (forwarded.configured) {
+        return c.json(forwarded.payload, forwarded.status);
+      }
+      if (!SAMPLE_CLASH_NODES.some((n) => n.nodeId === id)) {
+        return c.json({ error: "clash_operation_failed", message: "clashpool: exit node not found" }, 404);
+      }
+      return c.json({ nodeId: id, days: sampleTrafficDays(id, days), totals: sampleTrafficTotals(id) });
     } catch (err) {
       return c.json(
         {

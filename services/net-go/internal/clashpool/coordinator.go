@@ -187,6 +187,9 @@ type EnrichedNode struct {
 	// CountryCheckedAtIso is when the exit country was last looked up through the node.
 	CountryCheckedAtIso string          `json:"countryCheckedAtIso,omitempty"`
 	PlatformChecks      []PlatformCheck `json:"platformChecks"`
+	// Traffic sums the node's listener traffic (UTC days: today, 7 and 30 days); omitted when
+	// the store could not answer.
+	Traffic *NodeTraffic `json:"traffic,omitempty"`
 }
 
 // NodePatch holds the optional fields of a node update. MaxAccounts uses the Node.MaxAccounts
@@ -268,6 +271,12 @@ type Coordinator struct {
 
 	trafficMu       sync.Mutex
 	lastConnSamples map[string][2]int64
+	// pendingTraffic holds sampled per-node [upload, download] deltas until the next persist.
+	pendingTraffic map[string][2]int64
+
+	trafficTotalsMu sync.Mutex
+	trafficTotals   map[string]NodeTraffic
+	trafficTotalsAt time.Time
 }
 
 // NewCoordinator constructs a production Clash pool coordinator.
@@ -326,6 +335,7 @@ func NewCoordinator(opts CoordinatorOptions) *Coordinator {
 		platformCheckIntervalSec: max(0, opts.PlatformCheckIntervalSec),
 		platformProbes:           platformProbes,
 		lastConnSamples:          make(map[string][2]int64),
+		pendingTraffic:           make(map[string][2]int64),
 	}
 }
 
@@ -402,18 +412,7 @@ func (c *Coordinator) StartBackgroundTasks(ctx context.Context) {
 		}()
 	}
 
-	go func() {
-		ticker := time.NewTicker(60 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				c.flushTrafficStats(ctx)
-			}
-		}
-	}()
+	go c.runTrafficAccounting(ctx)
 
 	if c.platformCheckIntervalSec > 0 {
 		go c.runScheduledPlatformChecks(ctx, time.Duration(c.platformCheckIntervalSec)*time.Second)
@@ -471,7 +470,7 @@ func (c *Coordinator) Overview(ctx context.Context) (PoolOverview, error) {
 	if out.Subscriptions == nil {
 		out.Subscriptions = []Subscription{}
 	}
-	out.Nodes = c.EnrichedNodes()
+	out.Nodes = c.enrichedNodes(ctx)
 	out.Bindings = c.mgr.ListBindings()
 	if out.Bindings == nil {
 		out.Bindings = []AccountBindingRecord{}
@@ -495,11 +494,16 @@ func (c *Coordinator) Overview(ctx context.Context) (PoolOverview, error) {
 
 // EnrichedNodes converts current Manager nodes into sorted API views.
 func (c *Coordinator) EnrichedNodes() []EnrichedNode {
+	return c.enrichedNodes(context.Background())
+}
+
+func (c *Coordinator) enrichedNodes(ctx context.Context) []EnrichedNode {
 	raw := c.mgr.Snapshot()
 	capacity := c.mgr.Capacity()
+	traffic := c.nodeTrafficTotals(ctx)
 	out := make([]EnrichedNode, 0, len(raw))
 	for _, n := range raw {
-		out = append(out, c.enrich(n, capacity[n.ID]))
+		out = append(out, c.enrich(n, capacity[n.ID], traffic))
 	}
 	slices.SortFunc(out, func(a, b EnrichedNode) int {
 		if a.ListenerPort != b.ListenerPort {
@@ -516,10 +520,15 @@ func (c *Coordinator) EnrichedNode(nodeID string) (EnrichedNode, bool) {
 	if !ok {
 		return EnrichedNode{}, false
 	}
-	return c.enrich(n, c.mgr.Capacity()[nodeID]), true
+	return c.enrich(n, c.mgr.Capacity()[nodeID], c.nodeTrafficTotals(context.Background())), true
 }
 
-func (c *Coordinator) enrich(n Node, info CapacityInfo) EnrichedNode {
+func (c *Coordinator) enrich(n Node, info CapacityInfo, traffic map[string]NodeTraffic) EnrichedNode {
+	var nodeTraffic *NodeTraffic
+	if traffic != nil {
+		t := traffic[n.ID] // zeros when the node carried nothing in the last 30 days
+		nodeTraffic = &t
+	}
 	var probedISO string
 	if n.LastProbedAt != nil {
 		probedISO = n.LastProbedAt.UTC().Format(time.RFC3339)
@@ -573,6 +582,7 @@ func (c *Coordinator) enrich(n Node, info CapacityInfo) EnrichedNode {
 		CountrySource:       source,
 		CountryCheckedAtIso: countryISO,
 		PlatformChecks:      checks,
+		Traffic:             nodeTraffic,
 	}
 }
 
@@ -659,11 +669,15 @@ func (c *Coordinator) SyncSubscription(ctx context.Context, subID string, force 
 		return SyncResult{}, err
 	}
 
-	var rawBody []byte
+	var (
+		rawBody       []byte
+		usageInHeader bool
+	)
 	if sub.SourceKind == "inline" {
 		rawBody = []byte(sub.SourceURL)
 	} else {
-		rawBody, err = c.fetchSubscriptionURL(ctx, sub.SourceURL, sub.UserAgent)
+		var header http.Header
+		rawBody, header, err = c.fetchSubscriptionURL(ctx, sub.SourceURL, sub.UserAgent)
 		if err != nil {
 			now := time.Now().UTC()
 			sub.LastSyncAt = &now
@@ -671,12 +685,30 @@ func (c *Coordinator) SyncSubscription(ctx context.Context, subID string, force 
 			_ = c.store.UpsertSubscription(ctx, sub)
 			return SyncResult{Subscription: sub}, err
 		}
+		// Traffic and expiry from the provider, kept even if the body below fails to parse.
+		if usage, ok := ParseSubscriptionUserinfo(header.Get("Subscription-Userinfo"), time.Now()); ok {
+			sub.Usage = &usage
+			usageInHeader = true
+		}
 	}
 
 	parsed, err := clashcore.ParseSubscription(rawBody, clashcore.ParseOptions{
 		ExcludeRegex:         sub.ExcludeRegex,
 		AllowLoopbackServers: c.allowLoopback,
 	})
+	if err == nil && !usageInHeader {
+		// No header (inline source or a provider that omits it): read the info "nodes".
+		names := make([]string, 0, len(parsed.Skipped)+len(parsed.Nodes))
+		for _, s := range parsed.Skipped {
+			names = append(names, s.Name)
+		}
+		for _, n := range parsed.Nodes {
+			names = append(names, n.Name)
+		}
+		if usage, ok := UsageFromInfoNodes(names, time.Now()); ok {
+			sub.Usage = &usage
+		}
+	}
 	if err != nil {
 		now := time.Now().UTC()
 		sub.LastSyncAt = &now
@@ -1204,49 +1236,82 @@ func (c *Coordinator) selectNodesForProbe(nodeIDs []string) []Node {
 	return out
 }
 
-func (c *Coordinator) fetchSubscriptionURL(ctx context.Context, rawURL, userAgent string) ([]byte, error) {
+// fetchSubscriptionURL downloads a subscription and returns its body and response headers
+// (subscription-userinfo carries the provider's traffic and expiry).
+func (c *Coordinator) fetchSubscriptionURL(ctx context.Context, rawURL, userAgent string) ([]byte, http.Header, error) {
 	if err := netguard.ValidateOutboundURL(rawURL, c.allowLoopback); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if userAgent != "" {
 		req.Header.Set("User-Agent", userAgent)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("subscription HTTP %d", resp.StatusCode)
+		return nil, nil, fmt.Errorf("subscription HTTP %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSubscriptionBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(data) > maxSubscriptionBytes {
-		return nil, fmt.Errorf("subscription exceeds %d bytes", maxSubscriptionBytes)
+		return nil, nil, fmt.Errorf("subscription exceeds %d bytes", maxSubscriptionBytes)
 	}
-	return data, nil
+	return data, resp.Header, nil
 }
 
-func (c *Coordinator) flushTrafficStats(ctx context.Context) {
-	conns := c.rt.Connections()
-	if len(conns) == 0 {
-		return
+// Node traffic accounting. mihomo only exposes byte counters of open connections, so the
+// coordinator samples them every trafficSampleEvery (a closed connection's last bytes since its
+// previous sample, and connections shorter than one interval, go uncounted) and adds the deltas
+// to net.node_traffic_daily (UTC days) every trafficPersistEvery.
+const (
+	trafficSampleEvery  = 5 * time.Second
+	trafficPersistEvery = 60 * time.Second
+	trafficTotalsTTL    = 30 * time.Second
+	// MaxTrafficHistoryDays bounds NodeTrafficHistory.
+	MaxTrafficHistoryDays = 90
+)
+
+// runTrafficAccounting samples connection counters and persists the deltas until ctx ends, then
+// persists what was sampled since the last write.
+func (c *Coordinator) runTrafficAccounting(ctx context.Context) {
+	sample := time.NewTicker(trafficSampleEvery)
+	persist := time.NewTicker(trafficPersistEvery)
+	defer sample.Stop()
+	defer persist.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			finalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			c.flushTrafficStats(finalCtx)
+			cancel()
+			return
+		case <-sample.C:
+			c.sampleTraffic()
+		case <-persist.C:
+			c.flushTrafficStats(ctx)
+		}
 	}
+}
+
+// sampleTraffic adds each listener's byte growth since the previous sample to the pending deltas.
+func (c *Coordinator) sampleTraffic() {
+	conns := c.rt.Connections()
 
 	c.trafficMu.Lock()
 	defer c.trafficMu.Unlock()
 
-	activeIDs := make(map[string]struct{}, len(conns))
-	deltas := make(map[string][2]int64)
+	active := make(map[string]struct{}, len(conns))
 	for _, conn := range conns {
-		activeIDs[conn.ID] = struct{}{}
+		active[conn.ID] = struct{}{}
 		nodeID, ok := strings.CutPrefix(conn.Inbound, "sg-l-")
 		if !ok || nodeID == "" {
 			continue
@@ -1256,22 +1321,90 @@ func (c *Coordinator) flushTrafficStats(ctx context.Context) {
 		downDelta := max(0, conn.Download-prev[1])
 		c.lastConnSamples[conn.ID] = [2]int64{conn.Upload, conn.Download}
 		if upDelta > 0 || downDelta > 0 {
-			cur := deltas[nodeID]
+			cur := c.pendingTraffic[nodeID]
 			cur[0] += upDelta
 			cur[1] += downDelta
-			deltas[nodeID] = cur
+			c.pendingTraffic[nodeID] = cur
 		}
 	}
 	for id := range c.lastConnSamples {
-		if _, alive := activeIDs[id]; !alive {
+		if _, alive := active[id]; !alive {
 			delete(c.lastConnSamples, id)
 		}
 	}
+}
+
+// flushTrafficStats takes a last sample and writes the pending deltas to today's UTC row.
+func (c *Coordinator) flushTrafficStats(ctx context.Context) {
+	c.sampleTraffic()
+
+	c.trafficMu.Lock()
+	pending := c.pendingTraffic
+	c.pendingTraffic = make(map[string][2]int64)
+	c.trafficMu.Unlock()
+	if len(pending) == 0 {
+		return
+	}
 
 	today := time.Now().UTC()
-	for nodeID, pair := range deltas {
+	for nodeID, pair := range pending {
+		// A node removed meanwhile fails its foreign key; its last bytes are dropped.
 		_ = c.store.AddDailyTraffic(ctx, nodeID, today, pair[0], pair[1])
 	}
+	c.trafficTotalsMu.Lock()
+	c.trafficTotalsAt = time.Time{}
+	c.trafficTotalsMu.Unlock()
+}
+
+// nodeTrafficTotals returns per-node traffic totals, cached for trafficTotalsTTL and refreshed
+// after each persist; nil when the store cannot answer (views then omit traffic).
+func (c *Coordinator) nodeTrafficTotals(ctx context.Context) map[string]NodeTraffic {
+	c.trafficTotalsMu.Lock()
+	defer c.trafficTotalsMu.Unlock()
+	if c.trafficTotals != nil && time.Since(c.trafficTotalsAt) < trafficTotalsTTL {
+		return c.trafficTotals
+	}
+	totals, err := c.store.TrafficTotals(ctx, time.Now())
+	if err != nil {
+		return c.trafficTotals
+	}
+	c.trafficTotals, c.trafficTotalsAt = totals, time.Now()
+	return totals
+}
+
+// NodeTrafficHistory returns a node's traffic for each of the last `days` UTC days (oldest first,
+// zeros for days without traffic), days clamped to 1..MaxTrafficHistoryDays, and its totals read
+// fresh from the store (which also refreshes the cached totals).
+func (c *Coordinator) NodeTrafficHistory(ctx context.Context, nodeID string, days int) ([]DailyTraffic, NodeTraffic, error) {
+	if _, ok := c.mgr.GetNode(nodeID); !ok {
+		return nil, NodeTraffic{}, ErrNodeNotFound
+	}
+	days = min(max(days, 1), MaxTrafficHistoryDays)
+	to := time.Now().UTC()
+	from := to.AddDate(0, 0, -(days - 1))
+	rows, err := c.store.NodeTrafficDaily(ctx, nodeID, from, to)
+	if err != nil {
+		return nil, NodeTraffic{}, err
+	}
+	totals, err := c.store.TrafficTotals(ctx, to)
+	if err != nil {
+		return nil, NodeTraffic{}, err
+	}
+	c.trafficTotalsMu.Lock()
+	c.trafficTotals, c.trafficTotalsAt = totals, time.Now()
+	c.trafficTotalsMu.Unlock()
+	byDate := make(map[string]DailyTraffic, len(rows))
+	for _, r := range rows {
+		byDate[r.Date] = r
+	}
+	out := make([]DailyTraffic, 0, days)
+	for i := 0; i < days; i++ {
+		date := from.AddDate(0, 0, i).Format("2006-01-02")
+		d := byDate[date]
+		d.Date = date
+		out = append(out, d)
+	}
+	return out, totals[nodeID], nil
 }
 
 func deterministicNodeID(key string) string {

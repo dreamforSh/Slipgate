@@ -44,6 +44,54 @@ const (
 	MaxNodeAccounts = 100000
 )
 
+// ExitConflictError explains why a node may not carry traffic on its current exit IP: accepting
+// that exit would put the node's accounts (or its own VM slot) on an exit another account's VM
+// slot holds (ErrExitReserved), put sibling nodes' accounts on the node's own VM slot exit
+// (ErrExitShared), or carry more primary accounts than the exit's cap (ErrExitCapacityExceeded).
+// errors.Is matches Reason, so callers treat it like the same refusal at bind time.
+type ExitConflictError struct {
+	Reason error
+	NodeID string
+	ExitIP string
+	// Holder is the account whose VM slot holds the exit (reserved and shared conflicts).
+	Holder string
+	// Accounts are the primary accounts that would share the exit against the rules, sorted.
+	Accounts []string
+	// Occupied is how many primary accounts the exit would carry, against Limit, the tightest cap
+	// among the nodes carrying them (the cap of LimitNodeID); capacity conflicts only.
+	Occupied    int
+	Limit       int
+	LimitNodeID string
+}
+
+// Code is the stable API reason of the conflict.
+func (e *ExitConflictError) Code() string {
+	switch {
+	case errors.Is(e.Reason, ErrExitShared):
+		return "exit_shared"
+	case errors.Is(e.Reason, ErrExitCapacityExceeded):
+		return "exit_capacity_exceeded"
+	default:
+		return "exit_reserved"
+	}
+}
+
+func (e *ExitConflictError) Error() string {
+	switch {
+	case errors.Is(e.Reason, ErrExitShared):
+		return fmt.Sprintf("%v: node %s is the VM slot exit of account %s, but exit_ip=%s already serves %s",
+			e.Reason, e.NodeID, e.Holder, e.ExitIP, strings.Join(e.Accounts, ", "))
+	case errors.Is(e.Reason, ErrExitCapacityExceeded):
+		return fmt.Sprintf("%v: exit_ip=%s would carry %d accounts with node %s, cap %d (node %s)",
+			e.Reason, e.ExitIP, e.Occupied, e.NodeID, e.Limit, e.LimitNodeID)
+	default:
+		return fmt.Sprintf("%v: exit_ip=%s is held by account %s, so node %s cannot carry %s",
+			e.Reason, e.ExitIP, e.Holder, e.NodeID, strings.Join(e.Accounts, ", "))
+	}
+}
+
+func (e *ExitConflictError) Unwrap() error { return e.Reason }
+
 // Node describes one materialized Clash listener allocated for account egress.
 type Node struct {
 	ID               string
@@ -341,6 +389,90 @@ func (m *Manager) reservationHolderLocked(target *Node, accountID string) (strin
 		}
 	}
 	return "", "", false
+}
+
+// exitConflictLocked reports whether node carrying traffic on its current exit IP would join the
+// accounts of sibling nodes on that IP in a way BindAccount and ReserveExclusive refuse: node's
+// accounts (or its own VM slot) on an exit another account's VM slot holds, sibling accounts on
+// node's own VM slot exit, or more primary accounts than the tightest cap among the nodes
+// carrying them. Only conflicts across nodes count, so an overbooking of node alone (say after
+// the pool default was lowered) never blocks it; shadow followers never count.
+func (m *Manager) exitConflictLocked(node *Node) error {
+	if node.ExitIP == "" {
+		return nil
+	}
+	var own, others []string
+	for accID, b := range m.bindings {
+		if b.IsShadowFollower {
+			continue
+		}
+		bn, ok := m.nodes[b.NodeID]
+		if !ok || !sameExit(bn, node) {
+			continue
+		}
+		if bn.ID == node.ID {
+			own = append(own, accID)
+		} else {
+			others = append(others, accID)
+		}
+	}
+	slices.Sort(own)
+	slices.Sort(others)
+	ownHolder := m.reservations[node.ID]
+
+	// Another account's VM slot holds this exit IP through a sibling node.
+	for _, nodeID := range slices.Sorted(maps.Keys(m.reservations)) {
+		holder := m.reservations[nodeID]
+		rn, ok := m.nodes[nodeID]
+		if nodeID == node.ID || !ok || !sameExit(rn, node) || holder == ownHolder {
+			continue
+		}
+		var clash []string
+		if ownHolder != "" {
+			clash = append(clash, ownHolder)
+		}
+		for _, acc := range own {
+			if acc != holder && acc != ownHolder {
+				clash = append(clash, acc)
+			}
+		}
+		if len(clash) > 0 {
+			slices.Sort(clash)
+			return &ExitConflictError{Reason: ErrExitReserved, NodeID: node.ID, ExitIP: node.ExitIP, Holder: holder, Accounts: clash}
+		}
+	}
+
+	// Node's own VM slot would share its exit with the accounts of sibling nodes.
+	if ownHolder != "" {
+		var clash []string
+		for _, acc := range others {
+			if acc != ownHolder {
+				clash = append(clash, acc)
+			}
+		}
+		if len(clash) > 0 {
+			return &ExitConflictError{Reason: ErrExitShared, NodeID: node.ID, ExitIP: node.ExitIP, Holder: ownHolder, Accounts: clash}
+		}
+	}
+
+	// Joining sibling nodes' accounts must fit the tightest cap among the nodes involved.
+	if len(own) > 0 && len(others) > 0 {
+		occupied, involved := m.exitOccupancyLocked(node, "")
+		if limit, tight := m.tightestCap(involved); limit > 0 && occupied > limit {
+			accounts := slices.Concat(own, others)
+			slices.Sort(accounts)
+			return &ExitConflictError{
+				Reason:      ErrExitCapacityExceeded,
+				NodeID:      node.ID,
+				ExitIP:      node.ExitIP,
+				Accounts:    accounts,
+				Occupied:    occupied,
+				Limit:       limit,
+				LimitNodeID: tight.ID,
+			}
+		}
+	}
+	return nil
 }
 
 // SyncNodes reconciles nodes for a subscription while preventing sudden empty/partial airport drops.
@@ -671,7 +803,10 @@ func (m *Manager) ReportProbe(nodeID, observedExitIP string, latencyMS uint32, s
 	return nil
 }
 
-// ConfirmExitDrift clears the drift pause after administrator verification.
+// ConfirmExitDrift clears the drift pause after administrator verification. Accepting the new
+// exit makes the node routable again, so it is refused with an *ExitConflictError while that
+// would merge the node's accounts onto an exit a VM slot holds or that has no room left; the node
+// then stays paused (fail-closed) until its accounts move or the caps change.
 func (m *Manager) ConfirmExitDrift(nodeID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -679,6 +814,9 @@ func (m *Manager) ConfirmExitDrift(nodeID string) error {
 	node, ok := m.nodes[nodeID]
 	if !ok {
 		return ErrNodeNotFound
+	}
+	if err := m.exitConflictLocked(node); err != nil {
+		return err
 	}
 	node.DriftUnconfirmed = false
 	if node.Enabled && node.ExitIP != "" {

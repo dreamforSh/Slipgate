@@ -32,6 +32,7 @@ Slipgate 融合 [Linksyncx](../Linksyncx) 的企业级多平台网关与计费�
    - 每个活跃 `vm_slot` 必须绑定健康且不重叠的 `ClashNodeID` 与 `ExitIP`（`ErrSharedSlotEgress`）。
    - 普通账号可以按节点容量共用一个 Clash 出口（`max_accounts`：跟随 `SLIPGATE_MAX_ACCOUNTS_PER_EXIT_IP` 默认值、不限或上限 N；按出口 IP 计数，取同 IP 各节点中最小的容量，影子账号不占名额）。VM 槽位会通过 `clashpool.Manager.ReserveExclusive` 预留自己的出口：其他账号已在用的出口不能预留（`ErrExitShared`）；预留后，其他主账号无论容量多少都不能绑定这个出口或同 IP 的节点（`ErrExitReserved`）。
    - 每个账号只解析到一个节点；`clashpool.Manager.ResolveDialTarget` 在节点停用、熔断、漂移未确认或缺失时立即返回 `ErrExitCircuitOpen`，**绝不退化为宿主机直连**。共用同一节点的所有账号会一起被熔断。隐藏节点只是不出现在列表、选择器和自动分配中，路由不受影响。
+   - 出口 IP 漂移后，管理员确认新出口（`ConfirmExitDrift`）时会重新做与绑定相同的跨节点检查：新 IP 已被其他账号的 VM 槽位独占（`ErrExitReserved`）、本节点的 VM 槽位会与同 IP 其他节点的账号共用（`ErrExitShared`），或同 IP 主账号总数超过各节点中最小的容量（`ErrExitCapacityExceeded`）时，拒绝确认并返回 409 `exit_conflict`（列出冲突账号），节点保持熔断，直到账号迁走或容量调整。只涉及本节点自身的超额（例如调低默认容量后）不阻止确认。
 3. **20 路 Subagent 并发与 Native Handoff 锁**：
    - `slipgate-guestd` 在客机内部维护最多 20 路官方进程并发席位（`SlotQuotaWindow`）。
    - 开启原生工具交接（`native_handoff_enabled`）时，一旦首个可见工具字节（`onVisibleToolDelta`）交付调用方，即锁定当前槽位禁止换槽重试，并将重复 `tool_result` 与过期续接明确保留为 `409` / `410`。

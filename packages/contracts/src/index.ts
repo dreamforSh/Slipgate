@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ClashCapacityModeSchema, ClashCountrySourceSchema, ExitPlatformCheckSchema } from "./clash.ts";
+import { ClashCapacityModeSchema, ClashCountrySourceSchema, ClashNodeTrafficSchema, ExitPlatformCheckSchema } from "./clash.ts";
 import { ProviderSchema } from "./pool.ts";
 import { ClusterNodeSchema, VmMigrationJobSchema, VmRuntimeProfileSchema } from "./vm.ts";
 
@@ -101,6 +101,8 @@ export const ClashExitNodeSchema = z.object({
   countryCheckedAtIso: z.string().optional(),
   /** Latest availability per AI platform through this exit. */
   platformChecks: z.array(ExitPlatformCheckSchema).optional(),
+  /** Listener traffic: today and the last 7 / 30 UTC days (absent from older slipgate-net). */
+  traffic: ClashNodeTrafficSchema.optional(),
 });
 export type ClashExitNode = z.infer<typeof ClashExitNodeSchema>;
 

@@ -171,11 +171,11 @@ export function formatDateShort(iso: string | null | undefined): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-/** 1.2 MB / 842 KB — concise byte size formatting for release archives and download progress. */
+/** 1.2 MB / 842 KB / 1.5 TB — concise binary byte sizes (archives, downloads, proxy traffic). */
 export function formatBytes(bytes: number | null | undefined): string {
   const v = bytes ?? 0;
   if (!Number.isFinite(v) || v <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB"];
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
   let idx = 0;
   let val = v;
   while (val >= 1024 && idx < units.length - 1) {

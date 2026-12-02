@@ -146,8 +146,13 @@ export function nodeCountries(nodes: ClashExitNode[]): { code: string; count: nu
 
 /* ---------------- Sort ---------------- */
 
-export type NodeSortKey = "recommended" | "latency" | "name" | "country" | "bound" | "probed";
-export const NODE_SORT_KEYS: NodeSortKey[] = ["recommended", "latency", "name", "country", "bound", "probed"];
+export type NodeSortKey = "recommended" | "latency" | "name" | "country" | "bound" | "traffic" | "probed";
+export const NODE_SORT_KEYS: NodeSortKey[] = ["recommended", "latency", "name", "country", "bound", "traffic", "probed"];
+
+/** Bytes a node carried over the last 30 UTC days (0 when unknown). */
+export function nodeTraffic30d(n: ClashExitNode): number {
+  return n.traffic ? n.traffic.last30d.uploadBytes + n.traffic.last30d.downloadBytes : 0;
+}
 
 const STATUS_RANK: Record<NodeStatus, number> = { healthy: 0, degraded: 1, unprobed: 2, unhealthy: 3, drift: 4, disabled: 5 };
 
@@ -181,6 +186,9 @@ export function compareNodes(a: ClashExitNode, b: ClashExitNode, key: NodeSortKe
     }
     case "bound":
       return sign * (a.boundAccounts - b.boundAccounts) || byName;
+    case "traffic":
+      // Busiest first in the default direction.
+      return sign * (nodeTraffic30d(b) - nodeTraffic30d(a)) || byName;
     case "probed": {
       const at = (n: ClashExitNode) => (n.lastProbedAtIso ? Date.parse(n.lastProbedAtIso) : 0);
       return sign * (at(b) - at(a)) || byName;
