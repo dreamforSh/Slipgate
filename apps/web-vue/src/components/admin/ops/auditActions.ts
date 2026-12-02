@@ -135,6 +135,16 @@ export const AUDIT_ACTION_KEYS: Record<string, string> = {
   [`POST ${A}/pages`]: "sitePageCreate",
   [`PATCH ${A}/pages/:id`]: "sitePageUpdate",
   [`DELETE ${A}/pages/:id`]: "sitePageDelete",
+  [`PUT ${A}/registration-email-blacklist`]: "emailBlacklistUpdate",
+  [`POST ${A}/error-passthrough-rules`]: "errorPassthroughCreate",
+  [`PUT ${A}/error-passthrough-rules/:id`]: "errorPassthroughUpdate",
+  [`PATCH ${A}/error-passthrough-rules/:id`]: "errorPassthroughToggle",
+  [`DELETE ${A}/error-passthrough-rules/:id`]: "errorPassthroughDelete",
+  [`POST ${A}/usage/cleanup-tasks`]: "usageCleanupCreate",
+  [`POST ${A}/usage/cleanup-tasks/:id/cancel`]: "usageCleanupCancel",
+  [`PUT ${A}/email/templates/:event/:locale`]: "emailTemplateUpdate",
+  [`DELETE ${A}/email/templates/:event/:locale`]: "emailTemplateRestore",
+  [`PUT ${A}/panel-rate-limit`]: "panelRateLimitUpdate",
 };
 
 export function auditActionKey(method: string, route: string): string | null {

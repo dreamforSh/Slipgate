@@ -402,6 +402,27 @@ export class PostgresUsageRollupsStore implements UsageRollupsStore {
     };
   }
 
+  async recomputeRange(sinceIso: string, untilIso: string): Promise<void> {
+    const state = await this.ensureState();
+    const sealedMs = state.sealed_before ? new Date(state.sealed_before).getTime() : null;
+    const since = new Date(sinceIso);
+    const until = new Date(untilIso);
+    const hourSince = new Date(clampToSealed(floorUtcHourDate(since).getTime(), sealedMs));
+    const hourUntil = ceilUtcHourDate(until);
+    if (hourSince < hourUntil) {
+      await this.sql`DELETE FROM core.usage_rollups_hourly WHERE bucket_start >= ${hourSince} AND bucket_start < ${hourUntil}`;
+    }
+    const daySince = new Date(clampToSealed(floorUtcDayDate(since).getTime(), sealedMs));
+    const dayUntil = ceilUtcDayDate(until);
+    if (daySince < dayUntil) {
+      await this.sql`
+        DELETE FROM core.usage_rollups_daily
+         WHERE bucket_date >= ${daySince.toISOString().slice(0, 10)}::date AND bucket_date < ${dayUntil.toISOString().slice(0, 10)}::date
+      `;
+    }
+    await this.backfill({ sinceIso, untilIso, granularity: "both" });
+  }
+
   async querySeries(query: UsageRollupSeriesQuery): Promise<UsageRollupSeriesResponse> {
     const untilDate = new Date();
     const sinceDate = new Date(untilDate.getTime() - query.days * 86_400_000);

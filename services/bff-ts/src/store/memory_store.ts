@@ -63,6 +63,8 @@ import { MemoryChannelMonitorStore } from "./memory_channel_monitors.ts";
 import { MemoryPlatformQuotasStore } from "./memory_platform_quotas.ts";
 import { MemoryUsageRollupsStore } from "./memory_usage_rollups.ts";
 import { MemoryModerationStore } from "./memory_moderation.ts";
+import { MemoryErrorPassthroughStore } from "./memory_error_passthrough.ts";
+import { MemoryUsageCleanupStore } from "./memory_usage_cleanup.ts";
 import { MemoryPasskeyStore } from "./memory_passkeys.ts";
 import { MemorySitePagesStore } from "./memory_site_pages.ts";
 import { MemoryUserAttributesStore } from "./memory_user_attributes.ts";
@@ -218,6 +220,11 @@ export class MemoryControlStore implements ControlStore {
   });
 
   readonly moderation = new MemoryModerationStore();
+  readonly errorPassthrough = new MemoryErrorPassthroughStore();
+  readonly usageCleanup = new MemoryUsageCleanupStore({
+    usageLogs: this.usageLogs,
+    userEmail: (id) => this.users.get(id)?.email ?? null,
+  });
   readonly passkeys = new MemoryPasskeyStore();
   readonly userAttributes = new MemoryUserAttributesStore({ hasUser: (id) => this.users.has(id) });
   readonly sitePages = new MemorySitePagesStore();

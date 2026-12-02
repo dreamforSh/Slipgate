@@ -177,6 +177,20 @@ export class MemoryUsageRollupsStore implements UsageRollupsStore {
     };
   }
 
+  async recomputeRange(sinceIso: string, untilIso: string): Promise<void> {
+    const since = new Date(sinceIso);
+    const until = new Date(untilIso);
+    const drop = (map: Map<string, MutableRollupBucket>, fromMs: number, toMs: number) => {
+      for (const [key, bucket] of map) {
+        const ms = Date.parse(bucket.bucketIso);
+        if (ms >= fromMs && ms < toMs) map.delete(key);
+      }
+    };
+    drop(this.hourly, clampToSealed(floorUtcHourDate(since).getTime(), this.sealedBeforeMs), ceilUtcHourDate(until).getTime());
+    drop(this.daily, clampToSealed(floorUtcDayDate(since).getTime(), this.sealedBeforeMs), ceilUtcDayDate(until).getTime());
+    await this.backfill({ sinceIso, untilIso, granularity: "both" });
+  }
+
   async cleanupUsageLogs(req: UsageRollupCleanupRequest): Promise<UsageRollupCleanupResponse> {
     const retentionDays = req.retentionDays ?? this.usageRetentionDays;
     if (retentionDays <= 0) {

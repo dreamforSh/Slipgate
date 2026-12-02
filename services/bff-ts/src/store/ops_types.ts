@@ -151,6 +151,15 @@ export interface RegistrationOutcome {
   referrerId: string | null;
 }
 
+/** A user found by inbox identity (sign-up email blacklist matches). */
+export interface EmailIdentityUserMatch {
+  id: string;
+  email: string;
+  username: string;
+  status: "active" | "suspended";
+  createdAtIso: string;
+}
+
 /**
  * Operations & commerce persistence: user administration, portal settings, redeem/promo codes,
  * announcements, audit log, subscriptions and usage browsing.
@@ -219,6 +228,11 @@ export interface OpsStore {
   deleteUser(userId: string): Promise<void>;
   /** Bumps the token version of every user whose status changed (never suspends admins). */
   setUsersStatus(userIds: string[], status: "active" | "suspended"): Promise<number>;
+  /**
+   * Active, non-admin users whose address has one of these inbox identities
+   * (normalizeEmailForAliasDedup / commerce.email_alias_identity), newest first, at most `limit`.
+   */
+  findActiveUsersByEmailIdentities(identities: string[], limit: number): Promise<EmailIdentityUserMatch[]>;
   /** Signed wallet movement recorded as an `adjust` ledger entry (idempotent by key). */
   adjustWallet(userId: string, deltaNano: bigint, idempotencyKey: string, reason: string): Promise<bigint>;
   /**

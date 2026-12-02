@@ -57,6 +57,7 @@ import type {
   AdminUserUpdateInput,
   AuditLogInput,
   CreatePendingOAuthSignupInput,
+  EmailIdentityUserMatch,
   OpsStore,
   PendingOAuthSignupRecord,
   RegistrationExtras,
@@ -1098,6 +1099,21 @@ export class PostgresOpsStore implements OpsStore {
       RETURNING id
     `;
     return rows.length;
+  }
+
+  async findActiveUsersByEmailIdentities(identities: string[], limit: number): Promise<EmailIdentityUserMatch[]> {
+    const wanted = [...new Set(identities)];
+    if (wanted.length === 0 || limit <= 0) return [];
+    // Index probe on commerce.email_alias_identity(email) (migration 0008), same folding as the TS twin.
+    const rows = await this.sql<{ id: string; email: string; username: string | null; status: "active" | "suspended"; created_at: Date | string }[]>`
+      SELECT id, email, username, status, created_at
+        FROM commerce.users
+       WHERE commerce.email_alias_identity(email) = ANY(${wanted}::text[])
+         AND role <> 'admin' AND status = 'active'
+       ORDER BY created_at DESC, id
+       LIMIT ${limit}
+    `;
+    return rows.map((r) => ({ id: r.id, email: r.email, username: r.username ?? "", status: r.status, createdAtIso: iso(r.created_at) }));
   }
 
   async adjustWallet(userId: string, deltaNano: bigint, idempotencyKey: string, reason: string): Promise<bigint> {

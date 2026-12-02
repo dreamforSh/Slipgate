@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DataPlaneSyncErrorPassthroughRuleSchema } from "./error_passthrough.ts";
 import { DataPlaneSyncModerationSchema } from "./moderation.ts";
 import {
   ExecutionModeSchema,
@@ -144,6 +145,8 @@ export const DataPlaneSyncSnapshotSchema = z.object({
   discoveredModels: z.record(z.string(), z.array(z.string())).optional(),
   /** Prompt moderation policy + encrypted external API key synced to slipgate-net. */
   moderation: DataPlaneSyncModerationSchema.optional(),
+  /** Enabled global error passthrough rules in evaluation order (error_passthrough.ts). */
+  errorPassthroughRules: z.array(DataPlaneSyncErrorPassthroughRuleSchema).optional(),
   /** Unbanned `<kind>:<hash>` subject keys to purge from slipgate-core's in-memory ban table. */
   clearedRiskSubjects: z.array(z.string()).optional(),
   /** Clear all active bans in slipgate-core when admin triggers global ban cache flush. */

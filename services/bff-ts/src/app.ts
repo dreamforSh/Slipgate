@@ -18,6 +18,7 @@ import {
   type SetAccountPrivacyResponse,
   canonicalCredentialText,
   DashboardRangeSchema,
+  errorPassthroughSnapshotRules,
   DashboardGranularitySchema,
   AuthLoginRequestSchema,
   BulkUpdateApiKeysRequestSchema,
@@ -122,8 +123,12 @@ import { RegistrationGuardError } from "./store/auth_guards_store.ts";
 import { registerUserLimitRoutes, repriceForUser, UserRateCache, withApiKeyDefaults, withUserLimits } from "./routes/user_limits.ts";
 import { registerPlatformQuotaRoutes } from "./routes/platform_quotas.ts";
 import { UsageRollupService } from "./usage_rollups/service.ts";
+import { UsageCleanupService } from "./usage_cleanup/service.ts";
+import { registerUsageCleanupRoutes } from "./routes/usage_cleanup.ts";
 import { registerUsageRollupRoutes } from "./routes/usage_rollups.ts";
 import { registerModerationRoutes } from "./routes/moderation.ts";
+import { registerErrorPassthroughRoutes } from "./routes/error_passthrough.ts";
+import { PanelRateLimiter, registerPanelRateLimitRoutes } from "./panel_rate_limit.ts";
 import {
   credentialFingerprint,
   decryptSecret,
@@ -156,6 +161,8 @@ export interface BffAppOptions {
   probeMonitor?: ChannelMonitorProbeFn;
   /** Test hooks for full database backups (dump runner, object storage, part size, clock). */
   dbBackup?: DbBackupAppOptions;
+  /** Test hook: the usage cleanup worker (so a test can drain its queue deterministically). */
+  usageCleanupService?: UsageCleanupService;
 }
 
 const AdminCreditUserSchema = z.object({
@@ -649,6 +656,10 @@ export function createBffApp(options: BffAppOptions = {}): Hono<AuthEnv> {
     onError: (c) => c.json({ error: "payload_too_large", message: `Request body exceeds ${API_BODY_LIMIT_BYTES >> 20} MiB` }, 413),
   });
   app.use("/api/*", (c, next) => (c.req.path.startsWith("/api/v1/internal/") ? next() : apiBodyLimit(c, next)));
+  /** Console API rate limit (panel_rate_limit.ts): per address on public and sign-in endpoints here, per user after auth. */
+  const panelLimiter = new PanelRateLimiter(store);
+  app.use("/api/v1/public/*", panelLimiter.publicIp());
+  app.use("/api/v1/auth/*", panelLimiter.publicIp());
   const startedAt = Date.now();
   const stepUpGuard = totpStepUp(store, vaultSecret);
   const passkeyStepUpRegistry = new PasskeyStepUpRegistry();
@@ -663,6 +674,7 @@ export function createBffApp(options: BffAppOptions = {}): Hono<AuthEnv> {
     ready: async () => false,
     deliver: async () => {},
     siteName: async () => "Slipgate",
+    renderTemplate: async () => ({ subject: "", html: "" }),
   };
   let pricing: PricingService = { rules: async () => [], invalidate: () => undefined };
 
@@ -705,7 +717,7 @@ export function createBffApp(options: BffAppOptions = {}): Hono<AuthEnv> {
    * the prices the BFF bills.
    */
   async function exportEffectiveSnapshot(): Promise<DataPlaneSyncSnapshot> {
-    const [snapshot, access, entitlements, groups, overLimit, rules, moderation, overQuota] = await Promise.all([
+    const [snapshot, access, entitlements, groups, overLimit, rules, moderation, overQuota, passthroughRules] = await Promise.all([
       store.exportDataPlaneSnapshot(),
       store.ops.listUserAccess(),
       store.ops.subscriptionEntitlements(),
@@ -714,6 +726,7 @@ export function createBffApp(options: BffAppOptions = {}): Hono<AuthEnv> {
       pricing.rules(),
       store.moderation.exportDataPlaneModeration(),
       store.listOverQuotaAccountIds(),
+      store.errorPassthrough.listRules(),
     ]);
     // Accounts over their spend quota stop scheduling until usage falls back under the limit.
     if (overQuota.length > 0) {
@@ -732,6 +745,7 @@ export function createBffApp(options: BffAppOptions = {}): Hono<AuthEnv> {
       ...applyEntitlements(snapshot, access, entitlements, groups, new Set(overLimit)),
       priceRules: snapshotPriceRules(rules),
       moderation,
+      errorPassthroughRules: errorPassthroughSnapshotRules(passthroughRules),
       ...(clearAllRiskBans
         ? { clearAllRiskBans: true }
         : clearedRiskSubjects.length > 0
@@ -1140,6 +1154,7 @@ export function createBffApp(options: BffAppOptions = {}): Hono<AuthEnv> {
   app.use("/api/v1/user/*", sessions.requireAuth());
   // Backend (admin-only) mode: other users' sessions stop working at once.
   app.use("/api/v1/user/*", guards.backendModeUserGuard());
+  app.use("/api/v1/user/*", panelLimiter.authenticated());
 
   /** Sign out of all devices: bumps the caller's token version, ending every session at once. */
   app.post("/api/v1/user/sessions/revoke-all", async (c) => {
@@ -1510,7 +1525,9 @@ export function createBffApp(options: BffAppOptions = {}): Hono<AuthEnv> {
   // Admin Console Endpoints (RBAC: admin required)
   // ---------------------------------------------------------------------------
   app.use("/api/v1/admin/*", sessions.requireAdmin());
+  app.use("/api/v1/admin/*", panelLimiter.authenticated());
   app.use("/api/v1/admin/*", auditMiddleware(store));
+  registerPanelRateLimitRoutes(app, panelLimiter);
 
   registerSystemUpdateRoutes(app, {
     store,
@@ -3067,6 +3084,7 @@ export function createBffApp(options: BffAppOptions = {}): Hono<AuthEnv> {
     discoveredModels: discoveredModelsCache,
     sessions,
     publicCaptcha: () => guards.publicCaptcha(),
+    emailBlocked: (email) => guards.isEmailBlocked(email),
   });
   registerPasskeyRoutes(app, {
     store,
@@ -3110,6 +3128,10 @@ export function createBffApp(options: BffAppOptions = {}): Hono<AuthEnv> {
   registerUsageRollupRoutes(app, store);
   const usageRollupService = new UsageRollupService({ store });
   if (options.startSchedulers) usageRollupService.start();
+  const usageCleanupService = options.usageCleanupService ?? new UsageCleanupService({ store });
+  if (options.startSchedulers) usageCleanupService.start();
+  registerUsageCleanupRoutes(app, { store, service: usageCleanupService });
+  registerErrorPassthroughRoutes(app, { store, syncDataPlane: syncDataPlaneBestEffort });
   registerModerationRoutes(app, store, {
     verifyInternal: verifyInternalHeader,
     vaultSecret,

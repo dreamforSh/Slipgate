@@ -144,6 +144,8 @@ type SyncSnapshot struct {
 	UserLimits          *SyncUserLimitsInput   `json:"userLimits"` // enforced in user_limits.go
 	DiscoveredModels    map[string][]string    `json:"discoveredModels,omitempty"`
 	Moderation          *SyncModerationInput   `json:"moderation,omitempty"`
+	// ErrorPassthroughRules are the enabled global error passthrough rules (error_passthrough.go).
+	ErrorPassthroughRules []ErrorPassthroughRule `json:"errorPassthroughRules,omitempty"`
 }
 
 // SyncAckResult summarizes the result of applying a DataPlaneSyncSnapshot across Go and Zig.
@@ -329,6 +331,7 @@ type Coordinator struct {
 	coreSyncAckAt      time.Time
 	userLimits         userLimitGate  // per-user / per-group caps (user_limits.go)
 	moderation         moderationGate // prompt moderation rules & external gate (moderation.go)
+	errorPassthrough   errorPassthroughSet // global error passthrough rules (error_passthrough.go)
 	oauthRefresher     oauthRefreshDeduper
 	vertexTokens       *VertexTokenCache
 	guestToken         string
@@ -735,6 +738,7 @@ func (c *Coordinator) SyncSnapshot(ctx context.Context, snap SyncSnapshot) (Sync
 	c.mu.Unlock()
 	c.userLimits.apply(snap.UserLimits)
 	c.moderation.Apply(snap.Moderation, c.vault, c.allowPrivateUpstreams)
+	c.errorPassthrough.apply(snap.ErrorPassthroughRules)
 
 	res := SyncAckResult{
 		OK:             true,
@@ -1841,7 +1845,11 @@ func (c *Coordinator) HandleHTTP(w http.ResponseWriter, r *http.Request) {
 		metrics  RelayMetrics
 		relayErr error
 	)
-	if isMultimodal {
+	// The global error passthrough rules decide how the final upstream error is answered.
+	passRule, passMatched := c.matchErrorPassthrough(directive.Provider, upstreamResp)
+	if passMatched {
+		metrics = relayErrorPassthrough(w, upstreamResp, egressCodec, turn, passRule)
+	} else if isMultimodal {
 		metrics, relayErr = relayMultimodalResponse(w, upstreamResp, egressCodec, turn, &directive, startedAt, &c.mediaTasks)
 	} else if isExtended {
 		metrics, relayErr = relayExtendedResponse(w, upstreamResp, egressCodec, turn, &directive, startedAt)
@@ -1882,11 +1890,11 @@ func (c *Coordinator) HandleHTTP(w http.ResponseWriter, r *http.Request) {
 			firstNonEmpty(metrics.ErrorMessage, relayErr.Error()),
 			metrics.ErrorBody, attemptsMade, attemptsMade > 1,
 		))
-	} else if metrics.UpstreamStatus >= 400 {
+	} else if metrics.UpstreamStatus >= 400 && !(passMatched && passRule.SkipMonitoring) {
 		c.reportRequestError(buildDirectiveErrorReport(
 			r, requestID, startedAt, &directive, turn.PublicModel,
 			"upstream_http", fmt.Sprintf("upstream_http_%d", metrics.UpstreamStatus),
-			metrics.UpstreamStatus, metrics.UpstreamStatus,
+			errorPassthroughClientStatus(passRule, passMatched, metrics.UpstreamStatus), metrics.UpstreamStatus,
 			firstNonEmpty(metrics.ErrorType, "upstream_error"),
 			firstNonEmpty(metrics.ErrorCode, fmt.Sprintf("upstream_http_%d", metrics.UpstreamStatus)),
 			firstNonEmpty(metrics.ErrorMessage, http.StatusText(metrics.UpstreamStatus)),

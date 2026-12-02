@@ -84,7 +84,7 @@ import { generateTotpSecret, otpauthUrl, verifyTotp } from "../security/totp.ts"
 import { generateRedeemCodeText, randomCode } from "../store/ops_shared.ts";
 import { StoreError, type ControlStore } from "../store/types.ts";
 import { requireTargetingGroups } from "./announcements.ts";
-import { digestEmailCode, renderEmail, type MailService } from "./mail.ts";
+import { digestEmailCode, mailLocale, type MailService } from "./mail.ts";
 import { applyUserCaps, decorateAdminUsers, prepareUserLimitFields } from "./user_limits.ts";
 
 export interface OpsRouteContext {
@@ -105,6 +105,8 @@ export interface OpsRouteContext {
   sessions: SessionManager;
   /** The captcha widget parameters for public settings (auth_guards.ts; its config has secrets, so it lives apart). */
   publicCaptcha?: () => Promise<PublicCaptcha>;
+  /** Sign-up email blacklist (auth_guards.ts): binding an email is a sign-up of that inbox. */
+  emailBlocked?: (email: string) => Promise<boolean>;
 }
 
 type App = Hono<AuthEnv>;
@@ -477,6 +479,9 @@ export function registerOpsRoutes(app: App, ctx: OpsRouteContext): void {
     if (isReservedEmail(req.email)) {
       return c.json({ error: "email_reserved", message: "This email domain is reserved and can't be used" }, 400);
     }
+    if (ctx.emailBlocked && (await ctx.emailBlocked(req.email))) {
+      return c.json({ error: "email_blocked", message: "This email address can't be used to sign up" }, 400);
+    }
     if (await store.findUserByEmail(req.email)) {
       throw new StoreError("conflict", "Email is already registered");
     }
@@ -491,18 +496,9 @@ export function registerOpsRoutes(app: App, ctx: OpsRouteContext): void {
       await digestEmailCode(req.email, code),
       new Date(Date.now() + 10 * 60_000).toISOString(),
     );
-    const site = await mail.siteName();
-    const zh = (c.req.header("accept-language") ?? "").toLowerCase().startsWith("zh");
     await mail.deliver({
       to: req.email,
-      subject: zh ? `${site} 绑定邮箱验证码：${code}` : `${site} email binding code: ${code}`,
-      html: renderEmail(
-        site,
-        zh ? "绑定邮箱验证" : "Verify email binding",
-        [zh ? "请在个人资料页面输入以下验证码，10 分钟内有效。" : "Enter this code on your profile page. It expires in 10 minutes."],
-        undefined,
-        code,
-      ),
+      ...(await mail.renderTemplate("bind_email", mailLocale(c), { email: req.email, code, expires_minutes: "10" })),
     });
     return c.json({ sent: true, cooldownSeconds: 60 });
   });
@@ -517,6 +513,9 @@ export function registerOpsRoutes(app: App, ctx: OpsRouteContext): void {
     }
     if (isReservedEmail(req.email)) {
       return c.json({ error: "email_reserved", message: "This email domain is reserved and can't be used" }, 400);
+    }
+    if (ctx.emailBlocked && (await ctx.emailBlocked(req.email))) {
+      return c.json({ error: "email_blocked", message: "This email address can't be used to sign up" }, 400);
     }
     if (await store.findUserByEmail(req.email)) {
       throw new StoreError("conflict", "Email is already registered");

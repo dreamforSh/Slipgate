@@ -204,6 +204,10 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc(pattern, s.handleDataPlaneAlias)
 	}
 
+	// Claude Code posts telemetry batches to <base URL>/api/event_logging/batch. They are answered
+	// (and discarded) here, so clients pointed at the gateway log no errors and the BFF never sees them.
+	mux.HandleFunc("POST /api/event_logging/batch", handleClaudeEventLogging)
+
 	// ControlPlane management & commerce endpoints proxy to Bun BFF.
 	mux.Handle("/api/", s.bffProxy)
 	mux.Handle("/webhooks/", s.bffProxy)
@@ -564,6 +568,17 @@ func (s *Server) handleInternalDataPlaneSyncStatus(w http.ResponseWriter, r *htt
 		return
 	}
 	writeJSON(w, http.StatusOK, s.dpCoord.SyncStatus())
+}
+
+// claudeEventLoggingMaxBody bounds how much of a discarded telemetry batch is read.
+const claudeEventLoggingMaxBody = 1 << 20
+
+// handleClaudeEventLogging accepts a Claude Code telemetry batch and discards it (sub2api parity).
+func handleClaudeEventLogging(w http.ResponseWriter, r *http.Request) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, claudeEventLoggingMaxBody))
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{}`))
 }
 
 // dataPlaneAliasPatterns are the routes SDKs reach when their base URL omits /v1, plus Codex CLI

@@ -6,11 +6,20 @@ import {
   CaptchaTestRequestSchema,
   DEFAULT_CAPTCHA_CONFIG,
   DISABLED_PUBLIC_CAPTCHA,
+  isRegistrationEmailBlacklisted,
   isRegistrationEmailSuffixAllowed,
   isReservedEmail,
   loginAgreementRevision,
+  normalizeEmailForAliasDedup,
+  parseRegistrationEmailBlacklist,
+  REGISTRATION_EMAIL_BLACKLIST_ERROR_SAMPLE,
+  REGISTRATION_EMAIL_BLACKLIST_MATCH_LIMIT,
+  REGISTRATION_EMAIL_BLACKLIST_MAX,
+  registrationEmailBlacklistIdentities,
+  RegistrationEmailBlacklistMatchesRequestSchema,
   registrationEmailDomain,
   UpdateCaptchaConfigRequestSchema,
+  UpdateRegistrationEmailBlacklistRequestSchema,
   type CaptchaConfig,
   type CaptchaPassResponse,
   type CaptchaProof,
@@ -20,6 +29,9 @@ import {
   type LegalDocumentResponse,
   type PortalSettings,
   type PublicCaptcha,
+  type RegistrationEmailBlacklist,
+  type RegistrationEmailBlacklistMatchesResponse,
+  type UpdateRegistrationEmailBlacklistResponse,
 } from "@slipgate/contracts";
 import { WindowLimiter } from "./insights.ts";
 import type { AuthEnv, SessionManager } from "./middleware/auth.ts";
@@ -73,6 +85,20 @@ const MAX_PASSES = 20_000;
 export const REGISTER_ATTEMPTS_PER_MINUTE = 5;
 /** Portal settings reads behind the per-request guards are shared this long (writes here invalidate at once). */
 const SETTINGS_TTL_MS = 3_000;
+/** Sign-up email blacklist document in commerce.portal_settings: `{ emails: string[], updatedAtIso }`. */
+const BLACKLIST_BLOB_KEY = "registration_email_blacklist";
+/**
+ * The blacklist index (up to 20k inbox identities) is shared this long between sign-up checks;
+ * a save or any admin write in this process drops it at once, other replicas follow within the TTL.
+ */
+const BLACKLIST_TTL_MS = 60_000;
+
+/** The stored blacklist document, tolerant of hand-edited or partial rows. */
+function readBlacklistBlob(blob: Record<string, unknown> | null): { emails: string[]; updatedAtIso: string | null } {
+  const raw = Array.isArray(blob?.emails) ? blob.emails.filter((e): e is string => typeof e === "string") : [];
+  const updatedAtIso = typeof blob?.updatedAtIso === "string" ? blob.updatedAtIso : null;
+  return { emails: parseRegistrationEmailBlacklist(raw).emails, updatedAtIso };
+}
 
 const toHex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 const fromHex = (h: string) => new Uint8Array((h.match(/../g) ?? []).map((x) => Number.parseInt(x, 16)));
@@ -98,6 +124,13 @@ export const BACKEND_MODE_REFUSAL: GuardRefusal = {
   status: 403,
   error: "backend_mode",
   message: "Backend mode is on: sign-up and self-service are disabled and only administrators can sign in",
+};
+
+/** An address (or another address of its inbox) on the sign-up email blacklist. */
+export const EMAIL_BLOCKED_REFUSAL: GuardRefusal = {
+  status: 400,
+  error: "email_blocked",
+  message: "This email address can't be used to sign up",
 };
 
 export type CaptchaGate = { ok: true; enforced: boolean } | { ok: false; response: Response };
@@ -216,6 +249,7 @@ export class AuthGuards {
   private readonly passLimiter = new WindowLimiter(30, 60_000);
   private settingsCache: { at: number; value: Promise<PortalSettings> } | null = null;
   private captchaCache: { at: number; value: Promise<CaptchaState> } | null = null;
+  private blacklistCache: { at: number; value: Promise<Map<string, string>> } | null = null;
 
   constructor(opts: AuthGuardsOptions) {
     this.store = opts.store;
@@ -243,6 +277,7 @@ export class AuthGuards {
   invalidateSettings(): void {
     this.settingsCache = null;
     this.captchaCache = null;
+    this.blacklistCache = null;
   }
 
   async backendMode(): Promise<boolean> {
@@ -548,6 +583,7 @@ export class AuthGuards {
     if (!gate.ok) return { response: gate.response };
     const policy = this.registrationPolicy(req.email, settings);
     if ("refusal" in policy) return { response: refusalResponse(c, policy.refusal) };
+    if (await this.isEmailBlocked(req.email)) return { response: refusalResponse(c, EMAIL_BLOCKED_REFUSAL) };
     const conflict = await this.registrationConflict(req.email, policy.guard);
     if (conflict) return { response: refusalResponse(c, conflict) };
     return { guard: policy.guard };
@@ -567,6 +603,7 @@ export class AuthGuards {
     if (!gate.ok) return gate.response;
     const policy = this.registrationPolicy(req.email, settings);
     if ("refusal" in policy) return refusalResponse(c, policy.refusal);
+    if (await this.isEmailBlocked(req.email)) return refusalResponse(c, EMAIL_BLOCKED_REFUSAL);
     const conflict = await this.registrationConflict(req.email, policy.guard);
     if (!conflict) return null;
     // Its own code here: a plain 409 `conflict` from this route already means "a code was just
@@ -584,9 +621,114 @@ export class AuthGuards {
     if (!email) return settings.registrationEmailSuffixAllowlist.length > 0 ? "email_suffix_not_allowed" : null;
     const policy = this.registrationPolicy(email, settings);
     if ("refusal" in policy) return policy.refusal.error;
+    if (await this.isEmailBlocked(email)) return EMAIL_BLOCKED_REFUSAL.error;
     const conflict = await this.store.registrationEmailConflict(email, policy.guard);
     if (!conflict) return null;
     return conflict === "email_exists" ? "email_registered" : conflict;
+  }
+
+  /* ---------------- Sign-up email blacklist ---------------- */
+
+  /** Inbox identity -> blacklist entry, shared for BLACKLIST_TTL_MS (a failed read is not cached). */
+  private blacklistIndex(): Promise<Map<string, string>> {
+    const now = Date.now();
+    if (this.blacklistCache && now - this.blacklistCache.at < BLACKLIST_TTL_MS) return this.blacklistCache.value;
+    const value = this.store.ops
+      .getBlob(BLACKLIST_BLOB_KEY)
+      .then((blob) => registrationEmailBlacklistIdentities(readBlacklistBlob(blob).emails));
+    const entry = { at: now, value };
+    this.blacklistCache = entry;
+    value.catch(() => {
+      if (this.blacklistCache === entry) this.blacklistCache = null;
+    });
+    return value;
+  }
+
+  /**
+   * Whether new accounts may not use this address: it, or another address of the same inbox
+   * (+tag, Gmail dots, googlemail.com), is on the sign-up blacklist. Sign-up, sign-up codes,
+   * third-party sign-up and binding an email are checked; admin-created users are not.
+   */
+  async isEmailBlocked(email: string): Promise<boolean> {
+    return isRegistrationEmailBlacklisted(email, await this.blacklistIndex());
+  }
+
+  async getBlacklist(): Promise<RegistrationEmailBlacklist> {
+    const { emails, updatedAtIso } = readBlacklistBlob(await this.store.ops.getBlob(BLACKLIST_BLOB_KEY));
+    return { emails, max: REGISTRATION_EMAIL_BLACKLIST_MAX, updatedAtIso };
+  }
+
+  /** PUT: replaces the whole list; an entry that is not an address refuses the save (nothing is dropped silently). */
+  async updateBlacklist(c: Context): Promise<Response> {
+    const req = await jsonBody(c, UpdateRegistrationEmailBlacklistRequestSchema);
+    const { emails, invalid } = parseRegistrationEmailBlacklist(req.emails);
+    if (invalid.length > 0) {
+      const sample = invalid.slice(0, REGISTRATION_EMAIL_BLACKLIST_ERROR_SAMPLE).map((e) => e.slice(0, 80));
+      return c.json(
+        {
+          error: "email_blacklist_invalid",
+          message: `Not email addresses (${invalid.length}): ${sample.join(", ")}`,
+          invalid: sample,
+          invalidCount: invalid.length,
+        },
+        400,
+      );
+    }
+    if (emails.length > REGISTRATION_EMAIL_BLACKLIST_MAX) {
+      return c.json(
+        {
+          error: "email_blacklist_too_large",
+          message: `The email blacklist holds at most ${REGISTRATION_EMAIL_BLACKLIST_MAX} addresses`,
+          max: REGISTRATION_EMAIL_BLACKLIST_MAX,
+        },
+        400,
+      );
+    }
+    let added: string[] = [];
+    let removedCount = 0;
+    const updatedAtIso = new Date().toISOString();
+    await this.store.ops.updateBlob(BLACKLIST_BLOB_KEY, (current) => {
+      const previous = new Set(readBlacklistBlob(current).emails);
+      const next = new Set(emails);
+      added = emails.filter((e) => !previous.has(e));
+      removedCount = [...previous].filter((e) => !next.has(e)).length;
+      return { emails, updatedAtIso };
+    });
+    this.blacklistCache = null;
+    const res: UpdateRegistrationEmailBlacklistResponse = {
+      emails,
+      max: REGISTRATION_EMAIL_BLACKLIST_MAX,
+      updatedAtIso,
+      added,
+      removedCount,
+    };
+    return c.json(res);
+  }
+
+  /**
+   * POST .../matches: active, non-admin accounts whose inbox is one of the given addresses (or of
+   * the saved list), so a newly blocked address can be followed by suspending what already uses
+   * it. Invalid entries are skipped here (a lookup, not a save).
+   */
+  async blacklistMatches(c: Context): Promise<Response> {
+    const req = await jsonBody(c, RegistrationEmailBlacklistMatchesRequestSchema);
+    const emails = req.emails ? parseRegistrationEmailBlacklist(req.emails).emails : (await this.getBlacklist()).emails;
+    const identities = registrationEmailBlacklistIdentities(emails);
+    const limit = REGISTRATION_EMAIL_BLACKLIST_MATCH_LIMIT;
+    const users = identities.size ? await this.store.ops.findActiveUsersByEmailIdentities([...identities.keys()], limit + 1) : [];
+    const res: RegistrationEmailBlacklistMatchesResponse = {
+      items: users.slice(0, limit).map((u) => ({
+        userId: u.id,
+        email: u.email,
+        username: u.username,
+        status: u.status,
+        createdAtIso: u.createdAtIso,
+        matchedEntry: identities.get(normalizeEmailForAliasDedup(u.email)) ?? u.email,
+      })),
+      checked: emails.length,
+      truncated: users.length > limit,
+    };
+    return c.json(res);
   }
 
   /* ---------------- Legal documents ---------------- */
@@ -630,6 +772,10 @@ export function registerAuthGuardRoutes(app: Hono<AuthEnv>, guards: AuthGuards):
   app.get("/api/v1/admin/captcha", async (c) => c.json(await guards.captchaConfig()));
   app.patch("/api/v1/admin/captcha", (c) => guards.updateCaptcha(c));
   app.post("/api/v1/admin/captcha/test", (c) => guards.testCaptcha(c));
+
+  app.get("/api/v1/admin/registration-email-blacklist", async (c) => c.json(await guards.getBlacklist()));
+  app.put("/api/v1/admin/registration-email-blacklist", (c) => guards.updateBlacklist(c));
+  app.post("/api/v1/admin/registration-email-blacklist/matches", (c) => guards.blacklistMatches(c));
 
   app.post("/api/v1/auth/captcha/pass", (c) => guards.passRequest(c));
 

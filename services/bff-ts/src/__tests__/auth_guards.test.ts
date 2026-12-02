@@ -1,21 +1,29 @@
 import { describe, expect, it } from "bun:test";
 import { createHash, createHmac } from "node:crypto";
 import {
+  isRegistrationEmailBlacklisted,
   isRegistrationEmailSuffixAllowed,
   isReservedEmail,
   loginAgreementRevision,
   normalizeEmailForAliasDedup,
   normalizeLoginAgreementDocuments,
+  normalizeRegistrationEmailBlacklistEntry,
   normalizeRegistrationEmailSuffix,
+  parseRegistrationEmailBlacklist,
   PortalSettingsSchema,
   registrableEmailDomain,
+  registrationEmailBlacklistIdentities,
   registrationEmailDomain,
+  splitRegistrationEmailBlacklistText,
   type AuthSessionResponse,
   type CaptchaConfig,
   type CaptchaTestResult,
   type LegalDocumentResponse,
   type PortalSettings,
   type PublicSettings,
+  type RegistrationEmailBlacklist,
+  type RegistrationEmailBlacklistMatchesResponse,
+  type UpdateRegistrationEmailBlacklistResponse,
 } from "@slipgate/contracts";
 import { createBffApp } from "../app.ts";
 import type { MailMessage } from "../mail/smtp.ts";
@@ -689,6 +697,118 @@ describe("sign-up email policy", () => {
 /* Login agreement and legal pages                                                           */
 /* ---------------------------------------------------------------------------------------- */
 
+describe("sign-up email blacklist", () => {
+  it("normalises entries, splits pasted text and matches by inbox identity", () => {
+    expect(normalizeRegistrationEmailBlacklistEntry("  Spam.Bot@Example.COM.  ")).toBe("spam.bot@example.com");
+    expect(normalizeRegistrationEmailBlacklistEntry("no-at-sign")).toBeNull();
+    expect(normalizeRegistrationEmailBlacklistEntry("a b@example.com")).toBeNull();
+    expect(normalizeRegistrationEmailBlacklistEntry("user@localhost")).toBeNull();
+    expect(normalizeRegistrationEmailBlacklistEntry(`${"x".repeat(65)}@example.com`)).toBeNull();
+    expect(splitRegistrationEmailBlacklistText("a@x.test\nb@x.test, c@x.test；d@x.test  e@x.test")).toEqual([
+      "a@x.test",
+      "b@x.test",
+      "c@x.test",
+      "d@x.test",
+      "e@x.test",
+    ]);
+    const parsed = parseRegistrationEmailBlacklist(["B@x.test", "b@x.test", "", "oops", "oops", "c@x.test"]);
+    expect(parsed).toEqual({ emails: ["b@x.test", "c@x.test"], invalid: ["oops"] });
+    const identities = registrationEmailBlacklistIdentities(["John.Doe@gmail.com", "boss@corp.test"]);
+    expect(identities.get("johndoe@gmail.com")).toBe("John.Doe@gmail.com");
+    for (const variant of ["johndoe@googlemail.com", "j.o.h.n.d.o.e+x@gmail.com", "BOSS+news@corp.test"]) {
+      expect(isRegistrationEmailBlacklisted(variant, identities)).toBe(true);
+    }
+    // Dots matter outside the Gmail family; malformed input never matches.
+    expect(isRegistrationEmailBlacklisted("b.oss@corp.test", identities)).toBe(false);
+    expect(isRegistrationEmailBlacklisted("boss", identities)).toBe(false);
+    expect(isRegistrationEmailBlacklisted("anyone@corp.test", new Map())).toBe(false);
+  });
+
+  it("saves the list, blocks sign-up and sign-up codes of listed inboxes and finds accounts already using them", async () => {
+    const t = await bootstrap();
+    const path = "/api/v1/admin/registration-email-blacklist";
+    const empty = await t.call<RegistrationEmailBlacklist>("GET", path, { token: t.admin });
+    expect(empty.status).toBe(200);
+    expect(empty.body).toEqual({ emails: [], max: 20_000, updatedAtIso: null });
+
+    // Accounts that exist before the list does.
+    expect((await t.register("old.timer@gmail.com")).status).toBe(201);
+    expect((await t.register("keeper@corp.test")).status).toBe(201);
+
+    // A non-address refuses the whole save (nothing is dropped silently).
+    const bad = await t.call<{ error: string; invalid: string[]; invalidCount: number }>("PUT", path, {
+      token: t.admin,
+      body: { emails: ["ok@corp.test", "not-an-email", "also bad@corp.test"] },
+    });
+    expect(bad.status).toBe(400);
+    expect(bad.body.error).toBe("email_blacklist_invalid");
+    expect(bad.body.invalid).toEqual(["not-an-email", "also bad@corp.test"]);
+    expect(bad.body.invalidCount).toBe(2);
+    // Users can't touch it.
+    const user = await t.register("plain@corp.test");
+    expect((await t.call("GET", path, { token: user.body.accessToken })).status).toBe(403);
+
+    const saved = await t.call<UpdateRegistrationEmailBlacklistResponse>("PUT", path, {
+      token: t.admin,
+      body: { emails: ["OldTimer@GMAIL.com", "spammer@corp.test", "spammer@corp.test", "admin@guards.test"] },
+    });
+    expect(saved.status).toBe(200);
+    expect(saved.body.emails).toEqual(["oldtimer@gmail.com", "spammer@corp.test", "admin@guards.test"]);
+    expect(saved.body.added).toEqual(saved.body.emails);
+    expect(saved.body.removedCount).toBe(0);
+    expect(saved.body.updatedAtIso).toBeTruthy();
+
+    // Sign-up of a listed inbox, in any alias form, is refused; others are not.
+    for (const email of ["spammer@corp.test", "spammer+2@corp.test", "old.timer+x@googlemail.com"]) {
+      const res = await t.register(email);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe("email_blocked");
+    }
+    expect((await t.register("s.pammer@corp.test")).status).toBe(201);
+    // No sign-up code goes to a listed inbox either.
+    await t.enableMail();
+    const code = await t.call("POST", "/api/v1/auth/email-code", { body: { email: "SPAMMER@corp.test" } });
+    expect(code.status).toBe(400);
+    expect(code.body.error).toBe("email_blocked");
+    // Admin-created users are exempt.
+    expect((await t.call("POST", "/api/v1/admin/users", { token: t.admin, body: { email: "spammer+vip@corp.test", password: USER_PASSWORD } })).status).toBe(201);
+
+    // Existing active, non-admin accounts of listed inboxes (the admin's own one is never listed).
+    const matches = await t.call<RegistrationEmailBlacklistMatchesResponse>("POST", `${path}/matches`, { token: t.admin, body: {} });
+    expect(matches.status).toBe(200);
+    expect(matches.body.checked).toBe(3);
+    expect(matches.body.truncated).toBe(false);
+    expect(matches.body.items.map((m) => [m.email, m.matchedEntry]).sort()).toEqual([
+      ["old.timer@gmail.com", "oldtimer@gmail.com"],
+      ["spammer+vip@corp.test", "spammer@corp.test"],
+    ]);
+    // Only the given addresses when the caller names them (invalid ones are skipped).
+    const some = await t.call<RegistrationEmailBlacklistMatchesResponse>("POST", `${path}/matches`, {
+      token: t.admin,
+      body: { emails: ["spammer@corp.test", "junk"] },
+    });
+    expect(some.body.checked).toBe(1);
+    expect(some.body.items.map((m) => m.email)).toEqual(["spammer+vip@corp.test"]);
+    // Suspended accounts drop out of the matches.
+    const ids = matches.body.items.map((m) => m.userId);
+    expect((await t.call("POST", "/api/v1/admin/users/batch-status", { token: t.admin, body: { userIds: ids, status: "suspended" } })).status).toBe(200);
+    expect((await t.call<RegistrationEmailBlacklistMatchesResponse>("POST", `${path}/matches`, { token: t.admin, body: {} })).body.items).toEqual([]);
+
+    // Taking an entry off lets that inbox sign up again at once.
+    const trimmed = await t.call<UpdateRegistrationEmailBlacklistResponse>("PUT", path, {
+      token: t.admin,
+      body: { emails: ["oldtimer@gmail.com", "newcomer@corp.test"] },
+    });
+    expect(trimmed.body.added).toEqual(["newcomer@corp.test"]);
+    expect(trimmed.body.removedCount).toBe(2);
+    // The inbox already has the admin-created account, so the answer is the alias rule, not the list.
+    expect((await t.register("spammer+3@corp.test")).body.error).toBe("email_alias_exists");
+    expect((await t.call("POST", "/api/v1/auth/email-code", { body: { email: "fresh.spammer@corp.test" } })).status).toBe(200);
+    expect((await t.call("POST", "/api/v1/auth/email-code", { body: { email: "newcomer+1@corp.test" } })).body.error).toBe("email_blocked");
+    expect((await t.call<RegistrationEmailBlacklist>("GET", path, { token: t.admin })).body.emails).toEqual(["oldtimer@gmail.com", "newcomer@corp.test"]);
+  });
+});
+
 describe("login agreement", () => {
   it("validates, publishes document links with a revision and serves each document", async () => {
     const t = await bootstrap();
@@ -883,6 +1003,12 @@ describe("backend mode", () => {
     expect((await signIn({ sub: "sub-6", email: "x@users.noreply.slipgate", email_verified: true })).searchParams.get("oauth_error")).toBe(
       "email_reserved",
     );
+    // So does the email blacklist (saved through this app, whose own index is dropped at once).
+    expect((await api("PUT", "/api/v1/admin/registration-email-blacklist", t.admin, { emails: ["Blocked.User@gmail.com"] })).status).toBe(200);
+    expect((await signIn({ sub: "sub-7", email: "blockeduser+x@googlemail.com", email_verified: true })).searchParams.get("oauth_error")).toBe(
+      "email_blocked",
+    );
+    expect((await api("PUT", "/api/v1/admin/registration-email-blacklist", t.admin, { emails: [] })).status).toBe(200);
 
     // Through this app, so its own settings cache is dropped at once.
     expect((await api("PATCH", "/api/v1/admin/settings", t.admin, { backendModeEnabled: true })).status).toBe(200);

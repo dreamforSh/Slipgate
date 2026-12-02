@@ -20,7 +20,15 @@ import { useAuthStore } from "../../stores/auth";
 import { usePortalStore } from "../../stores/portal";
 import { useToastStore } from "../../stores/toast";
 
-const { t } = useI18n();
+const { t, te } = useI18n();
+
+/** Friendly copy for the sign-up guard codes bind-email shares (reserved domain, blacklist …). */
+function bindErrorText(err: unknown, fallback: string): string {
+  if (err instanceof ApiError && err.code && /^[a-z_]+$/.test(err.code) && te(`authGuards.errors.${err.code}`)) {
+    return t(`authGuards.errors.${err.code}`);
+  }
+  return errorText(err, fallback);
+}
 const auth = useAuthStore();
 const portal = usePortalStore();
 const toast = useToastStore();
@@ -109,7 +117,7 @@ async function sendBindEmailCode() {
     bindEmail.sentTo = email;
     toast.success(t("profile.bindEmail.codeSent"));
   } catch (err) {
-    toast.error(errorText(err, t("profile.bindEmail.sendCodeFailed")));
+    toast.error(bindErrorText(err, t("profile.bindEmail.sendCodeFailed")));
   } finally {
     bindEmail.sendingCode = false;
   }
@@ -133,7 +141,7 @@ async function submitBindEmail() {
     bindEmail.sentTo = "";
     toast.success(t("profile.bindEmail.saved"));
   } catch (err) {
-    toast.error(errorText(err, t("profile.bindEmail.failed")));
+    toast.error(bindErrorText(err, t("profile.bindEmail.failed")));
   } finally {
     bindEmail.saving = false;
   }

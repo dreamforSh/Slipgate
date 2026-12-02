@@ -182,6 +182,137 @@ export function isRegistrationEmailSuffixAllowed(email: string, allowlist: reado
 }
 
 /* ------------------------------------------------------------------------------------------ */
+/* Registration email blacklist (exact addresses, matched by inbox identity)                  */
+/* ------------------------------------------------------------------------------------------ */
+
+/** Most addresses the sign-up email blacklist holds. */
+export const REGISTRATION_EMAIL_BLACKLIST_MAX = 20_000;
+/** Longest local part (RFC 5321) and whole address an entry may have. */
+const BLACKLIST_LOCAL_MAX = 64;
+const BLACKLIST_ADDRESS_MAX = 254;
+/** Invalid entries named in a refusal (the rest are only counted). */
+export const REGISTRATION_EMAIL_BLACKLIST_ERROR_SAMPLE = 10;
+
+/**
+ * One blacklist entry in stored form: the whole address lower-cased and trimmed, the domain's
+ * trailing FQDN dot dropped; null when it is not a usable address (no "@", a bad domain, spaces or
+ * control characters in the local part, too long). The address is stored as typed (no alias
+ * folding) and matched by inbox identity, so blocking a.b@gmail.com also blocks
+ * ab+news@googlemail.com.
+ */
+export function normalizeRegistrationEmailBlacklistEntry(raw: string): string | null {
+  const parts = splitEmailForPolicy(raw);
+  if (!parts) return null;
+  const { local, domain } = parts;
+  if (local.length > BLACKLIST_LOCAL_MAX || !DOMAIN_RE.test(domain)) return null;
+  if (/[\s\p{Cc}]/u.test(local)) return null;
+  const email = `${local}@${domain}`;
+  return email.length <= BLACKLIST_ADDRESS_MAX ? email : null;
+}
+
+/** Pasted text (one address per line, or separated by commas, semicolons or spaces) as entries. */
+export function splitRegistrationEmailBlacklistText(text: string): string[] {
+  return text
+    .split(/[\s,;，；]+/u)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+/**
+ * A submitted blacklist: entries normalised and de-duplicated in their first order, blanks
+ * dropped, and the entries that are not addresses (as typed, de-duplicated).
+ */
+export function parseRegistrationEmailBlacklist(raw: readonly string[]): { emails: string[]; invalid: string[] } {
+  const emails: string[] = [];
+  const invalid: string[] = [];
+  const seen = new Set<string>();
+  const seenInvalid = new Set<string>();
+  for (const item of raw) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const email = normalizeRegistrationEmailBlacklistEntry(trimmed);
+    if (email === null) {
+      if (!seenInvalid.has(trimmed)) {
+        seenInvalid.add(trimmed);
+        invalid.push(trimmed);
+      }
+      continue;
+    }
+    if (seen.has(email)) continue;
+    seen.add(email);
+    emails.push(email);
+  }
+  return { emails, invalid };
+}
+
+/** Inbox identity -> the first blacklist entry of that inbox. */
+export function registrationEmailBlacklistIdentities(emails: readonly string[]): Map<string, string> {
+  const identities = new Map<string, string>();
+  for (const email of emails) {
+    const identity = normalizeEmailForAliasDedup(email);
+    if (identity && !identities.has(identity)) identities.set(identity, email);
+  }
+  return identities;
+}
+
+/** Whether the address, or another address of the same inbox, is on the blacklist. */
+export function isRegistrationEmailBlacklisted(email: string, identities: ReadonlyMap<string, string> | ReadonlySet<string>): boolean {
+  if (identities.size === 0 || !splitEmailForPolicy(email)) return false;
+  return identities.has(normalizeEmailForAliasDedup(email));
+}
+
+/** GET /api/v1/admin/registration-email-blacklist. */
+export const RegistrationEmailBlacklistSchema = z.object({
+  emails: z.array(z.string()),
+  max: z.number().int().positive(),
+  updatedAtIso: z.string().nullable(),
+});
+export type RegistrationEmailBlacklist = z.infer<typeof RegistrationEmailBlacklistSchema>;
+
+/** PUT body: the whole list (it replaces the saved one); duplicates and blanks are tolerated. */
+export const UpdateRegistrationEmailBlacklistRequestSchema = z.object({
+  emails: z.array(z.string().max(512)).max(REGISTRATION_EMAIL_BLACKLIST_MAX * 2),
+});
+export type UpdateRegistrationEmailBlacklistRequest = z.infer<typeof UpdateRegistrationEmailBlacklistRequestSchema>;
+
+/** PUT answer: the saved list plus what changed against the previous one. */
+export const UpdateRegistrationEmailBlacklistResponseSchema = RegistrationEmailBlacklistSchema.extend({
+  /** Entries that were not on the previous list (worth checking against existing accounts). */
+  added: z.array(z.string()),
+  removedCount: z.number().int().nonnegative(),
+});
+export type UpdateRegistrationEmailBlacklistResponse = z.infer<typeof UpdateRegistrationEmailBlacklistResponseSchema>;
+
+/** POST /api/v1/admin/registration-email-blacklist/matches: addresses to look up (omitted = the saved list). */
+export const RegistrationEmailBlacklistMatchesRequestSchema = z.object({
+  emails: z.array(z.string().max(512)).max(REGISTRATION_EMAIL_BLACKLIST_MAX).optional(),
+});
+export type RegistrationEmailBlacklistMatchesRequest = z.infer<typeof RegistrationEmailBlacklistMatchesRequestSchema>;
+
+/** An active, non-admin account whose address belongs to a blacklisted inbox. */
+export const RegistrationEmailBlacklistMatchSchema = z.object({
+  userId: z.string(),
+  email: z.string(),
+  username: z.string(),
+  status: z.enum(["active", "suspended"]),
+  createdAtIso: z.string(),
+  /** The blacklist entry of that inbox. */
+  matchedEntry: z.string(),
+});
+export type RegistrationEmailBlacklistMatch = z.infer<typeof RegistrationEmailBlacklistMatchSchema>;
+
+/** Most accounts one matches call lists (`truncated` says there were more). */
+export const REGISTRATION_EMAIL_BLACKLIST_MATCH_LIMIT = 2_000;
+
+export const RegistrationEmailBlacklistMatchesResponseSchema = z.object({
+  items: z.array(RegistrationEmailBlacklistMatchSchema),
+  /** Valid entries looked up. */
+  checked: z.number().int().nonnegative(),
+  truncated: z.boolean(),
+});
+export type RegistrationEmailBlacklistMatchesResponse = z.infer<typeof RegistrationEmailBlacklistMatchesResponseSchema>;
+
+/* ------------------------------------------------------------------------------------------ */
 /* Login agreement documents (terms, privacy …) and the public legal pages                    */
 /* ------------------------------------------------------------------------------------------ */
 
@@ -490,6 +621,8 @@ export const AUTH_GUARD_ERROR_CODES = [
   "email_reserved",
   /** 400: the domain is not on the registration allowlist (and the per-domain quota is off). */
   "email_suffix_not_allowed",
+  /** 400: the address (or another address of its inbox) is on the sign-up email blacklist. */
+  "email_blocked",
   /** 409: unlisted domain under the per-domain quota, which already has an account. */
   "email_domain_limit",
   /** 409: another account uses the same inbox (+tag / Gmail dot / googlemail variants). */

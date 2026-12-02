@@ -41,6 +41,8 @@ import type { ChannelMonitorStore } from "./channel_monitors_types.ts";
 import type { PlatformQuotasStore } from "./platform_quotas_types.ts";
 import type { UsageRollupsStore } from "./usage_rollups_types.ts";
 import type { ModerationStore } from "./moderation_types.ts";
+import type { ErrorPassthroughStore } from "./error_passthrough_types.ts";
+import type { UsageCleanupStore } from "./usage_cleanup_types.ts";
 import type { PasskeyStore } from "./passkeys_types.ts";
 import type { SitePagesStore } from "./site_pages_types.ts";
 import type { UserAttributesStore } from "./user_attributes_types.ts";
@@ -157,6 +159,10 @@ export interface ControlStore {
   readonly usageRollups: UsageRollupsStore;
   /** Prompt moderation rules, settings, and events (lane O5). */
   readonly moderation: ModerationStore;
+  /** Global error passthrough rules (sub2api parity), published in the data-plane snapshot. */
+  readonly errorPassthrough: ErrorPassthroughStore;
+  /** Filtered usage-log delete tasks run by the background worker (usage_cleanup/service.ts). */
+  readonly usageCleanup: UsageCleanupStore;
   /** WebAuthn passkeys (lane A2). */
   readonly passkeys: PasskeyStore;
   /** User custom attribute definitions & values, plus admin API keys (lane A4). */

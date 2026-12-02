@@ -75,6 +75,8 @@ import { PG_CHANNEL_MONITORS_SCHEMA_SQL, PostgresChannelMonitorStore } from "./p
 import { PG_PLATFORM_QUOTAS_SCHEMA_SQL, PostgresPlatformQuotasStore } from "./postgres_platform_quotas.ts";
 import { PG_USAGE_ROLLUPS_SCHEMA_SQL, PostgresUsageRollupsStore } from "./postgres_usage_rollups.ts";
 import { PG_MODERATION_SCHEMA_SQL, PostgresModerationStore } from "./postgres_moderation.ts";
+import { PG_ERROR_PASSTHROUGH_SCHEMA_SQL, PostgresErrorPassthroughStore } from "./postgres_error_passthrough.ts";
+import { PG_USAGE_CLEANUP_SCHEMA_SQL, PostgresUsageCleanupStore } from "./postgres_usage_cleanup.ts";
 import { PG_PASSKEYS_SCHEMA_SQL, PostgresPasskeyStore } from "./postgres_passkeys.ts";
 import { PG_SITE_PAGES_SCHEMA_SQL, PostgresSitePagesStore } from "./postgres_site_pages.ts";
 import { PG_USER_ATTRIBUTES_SCHEMA_SQL, PostgresUserAttributesStore } from "./postgres_user_attributes.ts";
@@ -171,6 +173,8 @@ export class PostgresControlStore implements ControlStore {
   readonly platformQuotas: PostgresPlatformQuotasStore;
   readonly usageRollups: PostgresUsageRollupsStore;
   readonly moderation: PostgresModerationStore;
+  readonly errorPassthrough: PostgresErrorPassthroughStore;
+  readonly usageCleanup: PostgresUsageCleanupStore;
   readonly passkeys: PostgresPasskeyStore;
   readonly userAttributes: PostgresUserAttributesStore;
   readonly sitePages: PostgresSitePagesStore;
@@ -196,6 +200,8 @@ export class PostgresControlStore implements ControlStore {
     this.platformQuotas = new PostgresPlatformQuotasStore(this.sql);
     this.usageRollups = new PostgresUsageRollupsStore(this.sql);
     this.moderation = new PostgresModerationStore(this.sql);
+    this.errorPassthrough = new PostgresErrorPassthroughStore(this.sql);
+    this.usageCleanup = new PostgresUsageCleanupStore(this.sql);
     this.passkeys = new PostgresPasskeyStore(this.sql);
     this.userAttributes = new PostgresUserAttributesStore(this.sql);
     this.sitePages = new PostgresSitePagesStore(this.sql);
@@ -672,6 +678,8 @@ export class PostgresControlStore implements ControlStore {
     await this.sql.unsafe(PG_PLATFORM_QUOTAS_SCHEMA_SQL);
     await this.sql.unsafe(PG_USAGE_ROLLUPS_SCHEMA_SQL);
     await this.sql.unsafe(PG_MODERATION_SCHEMA_SQL);
+    await this.sql.unsafe(PG_ERROR_PASSTHROUGH_SCHEMA_SQL);
+    await this.sql.unsafe(PG_USAGE_CLEANUP_SCHEMA_SQL);
     await this.sql.unsafe(PG_PASSKEYS_SCHEMA_SQL);
     await this.sql.unsafe(PG_OAUTH_EXTRAS_SCHEMA_SQL);
     await this.sql.unsafe(PG_USER_ATTRIBUTES_SCHEMA_SQL);

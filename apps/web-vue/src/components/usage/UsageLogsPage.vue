@@ -14,6 +14,7 @@ import { useNow } from "../../composables/useNow";
 import { usePersistentState } from "../../composables/usePersistentState";
 import { formatCompact } from "../../lib/format";
 import { useAuthStore } from "../../stores/auth";
+import UsageCleanupDrawer from "./UsageCleanupDrawer.vue";
 import UsageErrorsTab from "./UsageErrorsTab.vue";
 import UsageFilterBar from "./UsageFilterBar.vue";
 import UsageStatsCharts from "./UsageStatsCharts.vue";
@@ -108,6 +109,10 @@ watch(
   },
 );
 
+/** Admin-only background delete of usage rows (sub2api usage cleanup tasks). */
+const cleanupOpen = ref(false);
+const cleanupInitial = computed(() => ({ userId: filters.value.userId || undefined, groupId: filters.value.groupId || undefined }));
+
 async function exportCsv() {
   if (await usage.exportCsv()) toast.success(t("usageLogs.export.done"));
 }
@@ -137,8 +142,14 @@ refresh();
           <UiIcon :name="exporting ? 'loader' : 'download'" :size="15" :spin="exporting" />
           {{ exporting ? t("usageLogs.export.busy") : t("usageLogs.export.button") }}
         </button>
+        <button v-if="showErrors" type="button" class="btn btn-secondary" @click="cleanupOpen = true">
+          <UiIcon name="trash" :size="15" />
+          {{ t("usageLogs.cleanup.button") }}
+        </button>
       </template>
     </PageHeader>
+
+    <UsageCleanupDrawer v-if="showErrors" v-model:open="cleanupOpen" :groups="groups" :initial="cleanupInitial" />
 
     <UsageFilterBar
       v-model="filters"

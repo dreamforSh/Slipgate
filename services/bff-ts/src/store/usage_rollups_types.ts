@@ -20,6 +20,12 @@ export interface UsageRollupsStore {
   updateConfig(req: UpdateUsageRollupConfigRequest): Promise<UsageRollupStatus>;
   backfill(req: UsageRollupBackfillInput): Promise<UsageRollupBackfillResponse>;
   cleanupUsageLogs(req: UsageRollupCleanupRequest): Promise<UsageRollupCleanupResponse>;
+  /**
+   * Rebuilds the unsealed hourly and daily buckets touching [sinceIso, untilIso) from the usage
+   * logs left (drops them first, so a bucket whose rows are all gone disappears). Sealed buckets
+   * are history and stay. Used after a usage cleanup task deleted rows in the range.
+   */
+  recomputeRange(sinceIso: string, untilIso: string): Promise<void>;
   querySeries(query: UsageRollupSeriesQuery): Promise<UsageRollupSeriesResponse>;
 }
 

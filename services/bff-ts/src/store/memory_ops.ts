@@ -1,5 +1,6 @@
 import {
   DEFAULT_PORTAL_SETTINGS,
+  normalizeEmailForAliasDedup,
   normalizePortalSettings,
   type AdminUserItem,
   type AdminUserListQuery,
@@ -67,6 +68,7 @@ import type {
   AdminUserUpdateInput,
   AuditLogInput,
   CreatePendingOAuthSignupInput,
+  EmailIdentityUserMatch,
   OpsStore,
   PendingOAuthSignupRecord,
   RegistrationExtras,
@@ -721,6 +723,19 @@ export class MemoryOpsStore implements OpsStore {
       changed++;
     }
     return changed;
+  }
+
+  async findActiveUsersByEmailIdentities(identities: string[], limit: number): Promise<EmailIdentityUserMatch[]> {
+    const wanted = new Set(identities);
+    if (wanted.size === 0 || limit <= 0) return [];
+    const out: EmailIdentityUserMatch[] = [];
+    for (const u of this.core.users.values()) {
+      if (u.role === "admin" || u.status !== "active") continue;
+      if (!wanted.has(normalizeEmailForAliasDedup(u.email))) continue;
+      out.push({ id: u.id, email: u.email, username: u.username, status: u.status, createdAtIso: u.createdAtIso });
+    }
+    out.sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso) || a.id.localeCompare(b.id));
+    return out.slice(0, limit);
   }
 
   async adjustWallet(userId: string, deltaNano: bigint, idempotencyKey: string, reason: string): Promise<bigint> {

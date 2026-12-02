@@ -3,7 +3,19 @@ import type { z } from "zod";
 import {
   configuredPublicBaseUrl,
   DEFAULT_EMAIL_CONFIG,
+  EMAIL_TEMPLATE_SAMPLE_VALUES,
+  emailTemplateIssues,
   EmailConfigSchema,
+  EmailTemplateEventSchema,
+  EmailTemplateLocaleSchema,
+  PreviewEmailTemplateRequestSchema,
+  renderEmailTemplateText,
+  UpdateEmailTemplateRequestSchema,
+  type EmailTemplateContent,
+  type EmailTemplateEvent,
+  type EmailTemplateListResponse,
+  type EmailTemplateLocale,
+  type PreviewEmailTemplateResponse,
   ForgotPasswordRequestSchema,
   ResetPasswordRequestSchema,
   SendEmailCodeRequestSchema,
@@ -12,7 +24,9 @@ import {
   type EmailConfig,
 } from "@slipgate/contracts";
 import { WindowLimiter } from "../insights.ts";
+import { renderEmail } from "../mail/layout.ts";
 import { sendMail, type MailMessage, type SmtpConfig } from "../mail/smtp.ts";
+import { EmailTemplates } from "../mail/templates.ts";
 import type { AuthEnv, SessionManager } from "../middleware/auth.ts";
 import { clientIp } from "../security/client_ip.ts";
 import { decryptSecret, encryptSecret, hashPassword } from "../security/crypto.ts";
@@ -70,25 +84,44 @@ function isZh(c: Context): boolean {
   return (c.req.header("accept-language") ?? "").toLowerCase().startsWith("zh");
 }
 
-function escapeHtml(text: string): string {
-  return text.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
+/** Mail language of a request (Accept-Language). */
+export function mailLocale(c: Context): EmailTemplateLocale {
+  return isZh(c) ? "zh" : "en";
 }
 
-/** One branded, table-based (mail-client safe) card. */
-export function renderEmail(site: string, title: string, lines: string[], action?: { label: string; url: string }, code?: string): string {
-  const paragraphs = lines.map((l) => `<p style="margin:0 0 12px;color:#334155;font-size:14px;line-height:22px">${escapeHtml(l)}</p>`).join("");
-  const codeBlock = code
-    ? `<div style="margin:18px 0;padding:14px 0;border-radius:10px;background:#f1f5f9;text-align:center;font:600 28px/1 ui-monospace,Menlo,Consolas,monospace;letter-spacing:8px;color:#0f172a">${escapeHtml(code)}</div>`
-    : "";
-  const button = action
-    ? `<a href="${escapeHtml(action.url)}" style="display:inline-block;margin:8px 0 16px;padding:11px 22px;border-radius:10px;background:#0f766e;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px">${escapeHtml(action.label)}</a><p style="margin:0;color:#94a3b8;font-size:12px;word-break:break-all">${escapeHtml(action.url)}</p>`
-    : "";
-  return `<!doctype html><html><body style="margin:0;background:#f8fafc;font-family:-apple-system,Segoe UI,Roboto,'PingFang SC','Microsoft YaHei',sans-serif">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="padding:32px 12px"><tr><td align="center">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px">
-<tr><td style="padding:22px 28px;border-bottom:1px solid #e2e8f0;font-weight:700;font-size:16px;color:#0f766e">${escapeHtml(site)}</td></tr>
-<tr><td style="padding:24px 28px"><h1 style="margin:0 0 16px;font-size:18px;color:#0f172a">${escapeHtml(title)}</h1>${paragraphs}${codeBlock}${button}</td></tr>
-</table></td></tr></table></body></html>`;
+export { renderEmail };
+
+function templateParams(c: Context): { event: EmailTemplateEvent; locale: EmailTemplateLocale } {
+  const event = EmailTemplateEventSchema.safeParse(c.req.param("event"));
+  const locale = EmailTemplateLocaleSchema.safeParse(c.req.param("locale"));
+  if (!event.success || !locale.success) throw new StoreError("not_found", "No such email template");
+  return { event: event.data, locale: locale.data };
+}
+
+/** Refusal for a template missing a required variable or using one its event doesn't offer. */
+function templateRefusal(c: Context, event: EmailTemplateEvent, subject: string, html: string): Response | null {
+  const { missing, unknown } = emailTemplateIssues(event, subject, html);
+  if (missing.length > 0) {
+    return c.json(
+      {
+        error: "email_template_missing_placeholder",
+        message: `The template must keep ${missing.map((m) => `{{${m}}}`).join(", ")}`,
+        missing,
+      },
+      400,
+    );
+  }
+  if (unknown.length > 0) {
+    return c.json(
+      {
+        error: "email_template_unknown_placeholder",
+        message: `This email has no ${unknown.map((m) => `{{${m}}}`).join(", ")}`,
+        unknown,
+      },
+      400,
+    );
+  }
+  return null;
 }
 
 export function registerMailRoutes(app: Hono<AuthEnv>, ctx: MailRouteContext): MailService {
@@ -135,6 +168,13 @@ export function registerMailRoutes(app: Hono<AuthEnv>, ctx: MailRouteContext): M
     return (await store.ops.getSettings()).siteName || "Slipgate";
   }
 
+  const templates = new EmailTemplates(store);
+
+  /** A portal mail from its (saved or built-in) template; site_name is filled in here. */
+  async function renderTemplate(event: EmailTemplateEvent, locale: EmailTemplateLocale, values: Record<string, string>): Promise<EmailTemplateContent> {
+    return templates.render(event, locale, { site_name: await siteName(), ...values });
+  }
+
   /** Where reset links point: the configured public URL only, never the request's Host headers. */
   async function publicBaseUrl(): Promise<string | null> {
     return configuredPublicBaseUrl(await store.ops.getSettings());
@@ -157,21 +197,50 @@ export function registerMailRoutes(app: Hono<AuthEnv>, ctx: MailRouteContext): M
 
   app.post("/api/v1/admin/email/test", async (c) => {
     const { to } = await body(c, TestEmailRequestSchema);
-    const site = await siteName();
-    const zh = isZh(c);
     try {
-      await deliver({
-        to,
-        subject: zh ? `${site} 测试邮件` : `${site} test email`,
-        html: renderEmail(site, zh ? "邮件配置可用" : "Email delivery works", [
-          zh ? "这是一封测试邮件，说明 SMTP 配置正确。" : "This test message confirms your SMTP settings are correct.",
-        ]),
-      });
+      await deliver({ to, ...(await renderTemplate("test", mailLocale(c), { email: to })) });
     } catch (err) {
       if (err instanceof StoreError) throw err;
       return c.json({ error: "smtp_failed", message: err instanceof Error ? err.message : String(err) }, 502);
     }
     return c.json({ sent: true });
+  });
+
+  /* ---------------- Templates ---------------- */
+
+  app.get("/api/v1/admin/email/templates", async (c) => {
+    const res: EmailTemplateListResponse = { items: await templates.list() };
+    return c.json(res);
+  });
+
+  app.post("/api/v1/admin/email/templates/preview", async (c) => {
+    const req = await body(c, PreviewEmailTemplateRequestSchema);
+    const values = { ...EMAIL_TEMPLATE_SAMPLE_VALUES, site_name: await siteName() };
+    const issues = emailTemplateIssues(req.event, req.subject, req.html);
+    const res: PreviewEmailTemplateResponse = {
+      subject: renderEmailTemplateText(req.subject, values, false),
+      html: renderEmailTemplateText(req.html, values, true),
+      ...issues,
+    };
+    return c.json(res);
+  });
+
+  app.get("/api/v1/admin/email/templates/:event/:locale", async (c) => {
+    const { event, locale } = templateParams(c);
+    return c.json(await templates.get(event, locale));
+  });
+
+  app.put("/api/v1/admin/email/templates/:event/:locale", async (c) => {
+    const { event, locale } = templateParams(c);
+    const req = await body(c, UpdateEmailTemplateRequestSchema);
+    const refusal = templateRefusal(c, event, req.subject, req.html);
+    if (refusal) return refusal;
+    return c.json(await templates.save(event, locale, req));
+  });
+
+  app.delete("/api/v1/admin/email/templates/:event/:locale", async (c) => {
+    const { event, locale } = templateParams(c);
+    return c.json(await templates.restore(event, locale));
   });
 
   /* ---------------- Public ---------------- */
@@ -189,19 +258,10 @@ export function registerMailRoutes(app: Hono<AuthEnv>, ctx: MailRouteContext): M
     }
     const code = String(crypto.getRandomValues(new Uint32Array(1))[0]! % 1_000_000).padStart(6, "0");
     await store.ops.saveEmailCode(req.email, req.purpose, await digestEmailCode(req.email, code), new Date(Date.now() + CODE_TTL_MS).toISOString());
-    const site = await siteName();
-    const zh = isZh(c);
     try {
       await deliver({
         to: req.email,
-        subject: zh ? `${site} 验证码：${code}` : `${site} verification code: ${code}`,
-        html: renderEmail(
-          site,
-          zh ? "验证你的邮箱" : "Verify your email",
-          [zh ? "请在注册页面输入以下验证码，10 分钟内有效。" : "Enter this code on the sign-up page. It expires in 10 minutes."],
-          undefined,
-          code,
-        ),
+        ...(await renderTemplate("verify_code", mailLocale(c), { email: req.email, code, expires_minutes: String(CODE_TTL_MS / 60_000) })),
       });
     } catch (err) {
       return c.json({ error: "smtp_failed", message: err instanceof Error ? err.message : String(err) }, 502);
@@ -228,22 +288,15 @@ export function registerMailRoutes(app: Hono<AuthEnv>, ctx: MailRouteContext): M
     if (user && user.status === "active" && (!adminOnly || user.role === "admin") && resetAddressLimiter.allow(user.email.toLowerCase())) {
       const token = toHex(crypto.getRandomValues(new Uint8Array(32)));
       await store.ops.savePasswordReset(user.id, await sha256Hex(token), new Date(Date.now() + RESET_TTL_MS).toISOString());
-      const site = await siteName();
-      const zh = isZh(c);
       const link = `${base}/reset-password?token=${token}`;
       try {
         await deliver({
           to: user.email,
-          subject: zh ? `${site} 重置密码` : `Reset your ${site} password`,
-          html: renderEmail(
-            site,
-            zh ? "重置密码" : "Reset your password",
-            [
-              zh ? "我们收到了重置该账号密码的请求。点击下方按钮设置新密码，链接 30 分钟内有效。" : "We received a request to reset your password. Use the button below within 30 minutes.",
-              zh ? "如果不是你本人操作，请忽略这封邮件。" : "If this wasn't you, you can ignore this email.",
-            ],
-            { label: zh ? "设置新密码" : "Set a new password", url: link },
-          ),
+          ...(await renderTemplate("reset_password", mailLocale(c), {
+            email: user.email,
+            link,
+            expires_minutes: String(RESET_TTL_MS / 60_000),
+          })),
         });
       } catch (err) {
         console.warn(`[slipgate-bff] password reset mail failed: ${err instanceof Error ? err.message : err}`);
@@ -276,6 +329,7 @@ export function registerMailRoutes(app: Hono<AuthEnv>, ctx: MailRouteContext): M
       await deliver(msg);
     },
     siteName,
+    renderTemplate,
   };
 }
 
@@ -283,4 +337,6 @@ export interface MailService {
   ready(): Promise<boolean>;
   deliver(msg: MailMessage): Promise<void>;
   siteName(): Promise<string>;
+  /** Subject and HTML of a portal mail from its saved (else built-in) template; site_name is filled in. */
+  renderTemplate(event: EmailTemplateEvent, locale: EmailTemplateLocale, values: Record<string, string>): Promise<EmailTemplateContent>;
 }

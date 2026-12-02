@@ -45,9 +45,12 @@ import SettingsSaveBar from "../../components/settings/SettingsSaveBar.vue";
 import BackendModeCard from "../../components/settings/BackendModeCard.vue";
 import AuditRetentionSettingsRow from "../../components/admin/ops/AuditRetentionSettingsRow.vue";
 import AdminApiKeysPanel from "../../components/settings/AdminApiKeysPanel.vue";
+import EmailTemplatesPanel from "../../components/settings/EmailTemplatesPanel.vue";
+import PanelRateLimitCard from "../../components/settings/PanelRateLimitCard.vue";
 import CaptchaSettingsPanel from "../../components/settings/CaptchaSettingsPanel.vue";
 import LoginAgreementEditor from "../../components/settings/LoginAgreementEditor.vue";
 import RegistrationEmailPolicyCard from "../../components/settings/RegistrationEmailPolicyCard.vue";
+import RegistrationEmailBlacklistCard from "../../components/settings/RegistrationEmailBlacklistCard.vue";
 import SitePagesPanel from "../../components/settings/SitePagesPanel.vue";
 import GroupPicker from "../../components/admin/users/GroupPicker.vue";
 import { useAuthGuardSettings } from "../../components/settings/useAuthGuardSettings";
@@ -1311,6 +1314,9 @@ const stagger = (i: number) => ({ animationDelay: `${Math.min(i, 5) * 60}ms`, an
             :dirty-keys="guards.portalDirty"
             :errors="guards.portalErrors"
           />
+
+          <!-- Exact addresses that may not sign up (saved on its own, outside the save bar) -->
+          <RegistrationEmailBlacklistCard class="animate-slide-up motion-reduce:animate-none xl:col-span-2" :style="stagger(4)" />
         </div>
 
         <!-- ============ Sign-in security (captcha, backend mode) ============ -->
@@ -1333,7 +1339,8 @@ const stagger = (i: number) => ({ animationDelay: `${Math.min(i, 5) * 60}ms`, an
             :dirty="guards.portalDirty.includes('backendModeEnabled')"
           />
           <AuditRetentionSettingsRow class="animate-slide-up motion-reduce:animate-none" :style="stagger(4)" />
-          <AdminApiKeysPanel class="animate-slide-up motion-reduce:animate-none" :style="stagger(5)" />
+          <PanelRateLimitCard class="animate-slide-up motion-reduce:animate-none" :style="stagger(5)" />
+          <AdminApiKeysPanel class="animate-slide-up motion-reduce:animate-none" :style="stagger(6)" />
         </div>
 
         <!-- ============ Login agreement & legal documents ============ -->
@@ -1348,7 +1355,7 @@ const stagger = (i: number) => ({ animationDelay: `${Math.min(i, 5) * 60}ms`, an
         </div>
 
         <!-- ============ Email (SMTP) ============ -->
-        <div v-else-if="tab === 'email'" key="email">
+        <div v-else-if="tab === 'email'" key="email" class="space-y-6">
           <EmailSettingsPanel
             v-if="emailSaved"
             v-model="emailForm"
@@ -1383,6 +1390,8 @@ const stagger = (i: number) => ({ animationDelay: `${Math.min(i, 5) * 60}ms`, an
               <div class="h-9 animate-pulse rounded-lg bg-surface-2/70 motion-reduce:animate-none" />
             </div>
           </div>
+          <!-- Subject and HTML of each portal mail (saved on its own, outside the save bar) -->
+          <EmailTemplatesPanel class="animate-slide-up motion-reduce:animate-none" :style="stagger(2)" />
         </div>
 
         <!-- ============ Third-party sign-in ============ -->

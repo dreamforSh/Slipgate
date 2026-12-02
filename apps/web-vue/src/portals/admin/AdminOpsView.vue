@@ -6,6 +6,7 @@ import type { OpsOverview, OpsRange } from "@slipgate/contracts";
 import OpsAccountsTable from "../../components/admin/ops-monitor/OpsAccountsTable.vue";
 import OpsDeadLettersCard from "../../components/admin/ops-monitor/OpsDeadLettersCard.vue";
 import OpsErrorCenterPanel from "../../components/admin/ops-monitor/OpsErrorCenterPanel.vue";
+import OpsErrorPassthroughPanel from "../../components/admin/ops-monitor/OpsErrorPassthroughPanel.vue";
 import OpsAlertsPanel from "../../components/admin/ops-monitor/OpsAlertsPanel.vue";
 import OpsRollupsPanel from "../../components/admin/ops-monitor/OpsRollupsPanel.vue";
 import OpsFleetCard from "../../components/admin/ops-monitor/OpsFleetCard.vue";
@@ -32,19 +33,14 @@ const router = useRouter();
 const toast = useToastStore();
 const now = useNow(15_000);
 
-type OpsTab = "overview" | "errors" | "alerts" | "rollups";
-const initialTab: OpsTab =
-  route.query.tab === "errors"
-    ? "errors"
-    : route.query.tab === "alerts"
-      ? "alerts"
-      : route.query.tab === "rollups"
-        ? "rollups"
-        : "overview";
+type OpsTab = "overview" | "errors" | "alerts" | "rollups" | "passthrough";
+const OPS_TABS: OpsTab[] = ["overview", "errors", "alerts", "rollups", "passthrough"];
+const initialTab: OpsTab = OPS_TABS.includes(route.query.tab as OpsTab) ? (route.query.tab as OpsTab) : "overview";
 const tab = ref<OpsTab>(initialTab);
 const errorsVisited = ref(tab.value === "errors");
 const alertsVisited = ref(tab.value === "alerts");
 const rollupsVisited = ref(tab.value === "rollups");
+const passthroughVisited = ref(tab.value === "passthrough");
 const openErrorCount = ref(0);
 const firingAlertCount = ref(0);
 const errorRefreshToken = ref(0);
@@ -68,12 +64,14 @@ const tabs = computed(() => [
     label: t("security.ops.tabs.rollups"),
     icon: "database" as const,
   },
+  { key: "passthrough" as OpsTab, label: t("security.ops.tabs.passthrough"), icon: "shield" as const },
 ]);
 
 watch(tab, (value) => {
   if (value === "errors") errorsVisited.value = true;
   if (value === "alerts") alertsVisited.value = true;
   if (value === "rollups") rollupsVisited.value = true;
+  if (value === "passthrough") passthroughVisited.value = true;
   const query = { ...route.query };
   if (value === "overview") delete query.tab;
   else query.tab = value;
@@ -411,5 +409,7 @@ const stats = computed<Stat[]>(() => {
       :now="now"
       :refresh-token="errorRefreshToken"
     />
+
+    <OpsErrorPassthroughPanel v-if="passthroughVisited" v-show="tab === 'passthrough'" />
   </div>
 </template>

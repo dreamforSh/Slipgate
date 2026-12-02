@@ -4,6 +4,7 @@ import { stopAuditRetentionSweepers } from "./audit_retention.ts";
 import { stopAlertServices } from "./alerts/service.ts";
 import { stopChannelMonitorServices } from "./channel_monitors/service.ts";
 import { stopUsageRollupServices } from "./usage_rollups/service.ts";
+import { stopUsageCleanupServices } from "./usage_cleanup/service.ts";
 import { installCrashLogging } from "./logging/crash.ts";
 import { installConsoleCapture } from "./logging/logger.ts";
 import { stopSystemLogServices } from "./logging/service.ts";
@@ -93,6 +94,7 @@ const shutdown = async () => {
   stopAlertServices();
   stopChannelMonitorServices();
   stopUsageRollupServices();
+  stopUsageCleanupServices();
   // Writes the entries still queued before the pool closes.
   await stopSystemLogServices().catch(() => undefined);
   await store.close();

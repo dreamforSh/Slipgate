@@ -59,6 +59,8 @@ services:
       - ../migrations/core/0022_usage_rollup_sealed_before.sql:/docker-entrypoint-initdb.d/49_core_usage_rollup_sealed_before.sql:ro
       - ../migrations/core/0023_account_test_runs.sql:/docker-entrypoint-initdb.d/50_core_account_test_runs.sql:ro
       - ../migrations/core/0024_account_test_plans.sql:/docker-entrypoint-initdb.d/51_core_account_test_plans.sql:ro
+      - ../migrations/core/0025_error_passthrough_rules.sql:/docker-entrypoint-initdb.d/52_core_error_passthrough_rules.sql:ro
+      - ../migrations/core/0026_usage_cleanup_tasks.sql:/docker-entrypoint-initdb.d/53_core_usage_cleanup_tasks.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-slipgate} -d ${POSTGRES_DB:-slipgate}"]
       interval: 5s
