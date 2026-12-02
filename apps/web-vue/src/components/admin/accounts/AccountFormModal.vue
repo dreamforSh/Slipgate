@@ -11,7 +11,6 @@ import {
   type AccountAuthKind,
   type AccountExitBinding,
   type AccountImportResult,
-  type ClashExitNode,
   type AccountInitialStatus,
   type AccountMode,
   type AccountOAuthProvider,
@@ -54,7 +53,8 @@ import { platformShortLabel, platformStyle } from "../../../lib/platformStyle";
 import { useAuthStore } from "../../../stores/auth";
 import { useToastStore } from "../../../stores/toast";
 import UiSelect from "../../ui/UiSelect.vue";
-import { exitAvailability, isStaticExit, modeUsesExit, type ExitAvailability, type ExitPool } from "./exitPool";
+import { exitAvailability, modeUsesExit, pickExits, type ExitPool } from "./exitPool";
+import { nodeFreeSlots } from "../clash/nodeFilters";
 import TempUnschedRulesEditor from "./TempUnschedRulesEditor.vue";
 import { ruleProblem, sameRules, toEditable, toRule, type EditableRule } from "./tempUnschedRules";
 
@@ -604,7 +604,7 @@ function reset() {
     formUtlsProfileId.value = bound?.utlsProfileId ?? "";
     return;
   }
-  // An exit IP serves one account, so a duplicate never inherits the original's exit.
+  // Exits are capacity-limited (one account per exit IP by default), so a duplicate never inherits the original's exit.
   formExitNodeId.value = "";
   formUtlsProfileId.value = "";
   if (props.template) {
@@ -676,45 +676,13 @@ const currentBinding = computed(() => (editing.value ? props.exitPool.bindingByA
 const exitPickerDisabled = computed(() => props.exitPool.standalone || props.exitPool.failed);
 const exitNeeded = computed(() => modeUsesExit(formMode.value));
 
-interface ExitOption {
-  nodeId: string;
-  label: string;
-  availability: ExitAvailability;
-}
-
-function exitOption(node: ClashExitNode): ExitOption {
-  const availability = exitAvailability(node, currentBinding.value);
-  const parts = [node.name, node.exitIp || t("accounts.form.exit.unprobed")];
-  if (node.exitIp && node.latencyMs > 0) parts.push(`${node.latencyMs} ms`);
-  const label = parts.join(" · ");
-  return {
-    nodeId: node.nodeId,
-    availability,
-    // An unprobed exit already reads "not probed" in place of its IP; other reasons are appended.
-    label:
-      availability === "ok" || availability === "unprobed"
-        ? label
-        : `${label}（${t(`accounts.form.exit.reasons.${availability}`)}）`,
-  };
-}
-
-/** Free healthy exits first, fastest first; unavailable ones stay listed (disabled) with the reason. */
-function exitOptions(list: ClashExitNode[]): ExitOption[] {
-  return list
-    .map(exitOption)
-    .sort((a, b) => {
-      const rank = (o: ExitOption) => (o.availability === "ok" ? 0 : 1);
-      const na = props.exitPool.nodeById.get(a.nodeId)!;
-      const nb = props.exitPool.nodeById.get(b.nodeId)!;
-      return rank(a) - rank(b) || (na.latencyMs || 1e9) - (nb.latencyMs || 1e9);
-    });
-}
-
-const clashExitOptions = computed(() => exitOptions(props.exitPool.clashNodes));
-const staticExitOptions = computed(() => exitOptions(props.exitPool.staticNodes));
-const freeExitCount = computed(
-  () => [...clashExitOptions.value, ...staticExitOptions.value].filter((o) => o.availability === "ok").length,
-);
+/** Room for new accounts on usable exits (never hidden or VM-reserved); "∞" when an unlimited exit is usable. */
+const freeExitSlots = computed(() => {
+  const room = props.exitPool.nodes
+    .filter((n) => exitAvailability(n, null) === "ok")
+    .reduce((sum, n) => sum + nodeFreeSlots(n), 0);
+  return Number.isFinite(room) ? String(room) : "∞";
+});
 
 watch(formExitNodeId, (nodeId) => {
   if (!nodeId) formUtlsProfileId.value = "";
@@ -735,11 +703,9 @@ async function applyExit(accountId: string, current: AccountExitBinding | null):
   if (err) toast.warning(t("accounts.form.exit.bindFailed", { message: err }));
 }
 
-/** After a batch create: one free healthy exit per new account, in list order. */
+/** After a batch create: a usable exit with room per new account (least loaded, then fastest). */
 async function autoAssignExits(accountIds: string[]): Promise<void> {
-  const free = [...clashExitOptions.value, ...staticExitOptions.value]
-    .filter((o) => o.availability === "ok")
-    .map((o) => o.nodeId);
+  const free = pickExits(props.exitPool.nodes, accountIds.length);
   let bound = 0;
   for (const accountId of accountIds) {
     const nodeId = free.shift();
@@ -1376,7 +1342,7 @@ const credentialPlaceholder = computed(() => {
             {{ t("accounts.form.exit.batchAuto") }}
           </label>
           <p class="text-2xs leading-relaxed text-fg-subtle">
-            {{ exitNeeded ? t("accounts.form.exit.batchHint", { n: freeExitCount }) : t("accounts.form.exit.directHint") }}
+            {{ exitNeeded ? t("accounts.form.exit.batchHint", { n: freeExitSlots }) : t("accounts.form.exit.directHint") }}
           </p>
         </div>
 

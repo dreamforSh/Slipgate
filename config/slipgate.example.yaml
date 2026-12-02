@@ -24,12 +24,18 @@ clash_pool:
   data_dir: "/var/run/slipgate/clash"
   port_min: 20000
   port_max: 24999
+  # Default cap for nodes without their own capacity (per node: default / unlimited / N, counted
+  # per exit IP). Accounts sharing a node all fail closed together; VM slot exits stay exclusive.
   max_accounts_per_exit_ip: 1
   drop_guard_threshold: 0.50
   fail_closed: true
   probe_url: "https://www.gstatic.com/generate_204"
   ip_echo_url: "https://api.ipify.org?format=json"
   probe_interval_sec: 300
+  # Exit country through each node (Cloudflare trace loc=), falling back to the node name.
+  geo_trace_urls: ["https://www.cloudflare.com/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace"]
+  # OpenAI / Anthropic / Gemini / xAI availability re-check period through each exit (0 = manual).
+  platform_check_interval_sec: 0
 
 vm_pool:
   enabled: true

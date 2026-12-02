@@ -3,10 +3,14 @@ import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import type { ClashExitNode, ClashSubscription, StaticIpProtocol } from "@slipgate/contracts";
 import ConfirmButton from "../../ui/ConfirmButton.vue";
+import CountryFlag from "../../ui/CountryFlag.vue";
 import UiBadge from "../../ui/UiBadge.vue";
 import UiIcon from "../../ui/UiIcon.vue";
 import UiSwitch from "../../ui/UiSwitch.vue";
+import { countryName } from "../../../lib/countries";
 import { formatDateShort, formatRelative, healthLabel, healthTone, type Tone } from "../../../lib/format";
+import PlatformBadges from "./PlatformBadges.vue";
+import { nodeBindState, nodeCapLabel } from "./nodeFilters";
 
 /**
  * One static IP as a card, matching the Clash node cards: protocol and endpoint, health,
@@ -46,6 +50,7 @@ const healthDot = computed(() => {
     <header class="flex items-start gap-2.5 px-4 pt-4">
       <div class="min-w-0 flex-1">
         <div class="flex min-w-0 items-center gap-1.5">
+          <CountryFlag v-if="node" :code="node.countryCode" :source="node.countrySource" :size="13" />
           <h3 class="truncate text-sm font-semibold text-fg" :title="row.name">{{ row.name }}</h3>
           <UiBadge v-if="row.protocol" :tone="PROTOCOL_TONE[row.protocol]" mono class="shrink-0">{{ PROTOCOL_LABEL[row.protocol] }}</UiBadge>
         </div>
@@ -83,9 +88,9 @@ const healthDot = computed(() => {
         <p class="text-2xs text-fg-subtle">{{ t("clash.ips.columns.accounts") }}</p>
         <p
           class="mt-0.5 font-mono text-sm tabular-nums"
-          :class="node && node.boundAccounts >= node.maxAccounts ? 'text-warning' : 'text-fg'"
+          :class="node && nodeBindState(node) === 'full' ? 'text-warning' : 'text-fg'"
         >
-          {{ node ? `${node.boundAccounts}/${node.maxAccounts}` : "-" }}
+          {{ node ? `${node.boundAccounts}/${nodeCapLabel(node)}` : "-" }}
         </p>
       </div>
       <div class="min-w-0 px-1.5">
@@ -100,6 +105,7 @@ const healthDot = computed(() => {
         <UiIcon name="globe" :size="13" class="shrink-0 text-fg-subtle" />
         <span v-if="node?.exitIp" class="font-mono text-fg">{{ node.exitIp }}</span>
         <span v-else class="italic text-fg-subtle">{{ t("clash.nodes.unprobed") }}</span>
+        <span v-if="node?.countryCode" class="truncate text-fg-muted">· {{ countryName(node.countryCode) }}</span>
         <span v-if="node" class="ml-auto shrink-0 text-2xs text-fg-subtle" :title="node.lastProbedAtIso">
           {{ node.lastProbedAtIso ? formatRelative(node.lastProbedAtIso, now) : t("clash.nodes.card.neverProbed") }}
         </span>
@@ -119,6 +125,7 @@ const healthDot = computed(() => {
           {{ t("clash.actions.acceptExit") }}
         </button>
       </div>
+      <PlatformBadges v-if="node?.platformChecks?.length" :node="node" :now="now" class="mt-2" />
     </div>
 
     <!-- Bindings + actions -->

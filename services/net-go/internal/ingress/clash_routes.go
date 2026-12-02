@@ -18,6 +18,7 @@ func (s *Server) registerClashInternalRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /internal/net/clash/subscriptions/{id}/sync", s.handleSyncClashSubscription)
 	mux.HandleFunc("DELETE /internal/net/clash/subscriptions/{id}", s.handleDeleteClashSubscription)
 	mux.HandleFunc("POST /internal/net/clash/nodes/probe", s.handleProbeClashNodes)
+	mux.HandleFunc("POST /internal/net/clash/nodes/platform-check", s.handleCheckClashPlatforms)
 	mux.HandleFunc("POST /internal/net/clash/nodes/{id}/confirm-drift", s.handleConfirmClashDrift)
 	mux.HandleFunc("PATCH /internal/net/clash/nodes/{id}", s.handlePatchClashNode)
 	mux.HandleFunc("POST /internal/net/clash/bindings", s.handleBindAccountExit)
@@ -181,6 +182,47 @@ func (s *Server) handleConfirmClashDrift(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+func (s *Server) handleCheckClashPlatforms(w http.ResponseWriter, r *http.Request) {
+	coord := s.requireClashCoordinator(w, r)
+	if coord == nil {
+		return
+	}
+	var req struct {
+		NodeIDs []string `json:"nodeIds"`
+	}
+	if !decodeOptionalJSON(r, 64<<10, &req) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request"})
+		return
+	}
+	results, err := coord.CheckPlatforms(r.Context(), req.NodeIDs)
+	if err != nil && r.Context().Err() == nil {
+		writeClashError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+// parseNodeCapacity maps the API capacity (null = pool default, 0 = unlimited, N = cap) to the
+// clashpool.Node.MaxAccounts encoding (0 = pool default, -1 = unlimited, N = cap).
+func parseNodeCapacity(raw json.RawMessage) (int, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "null" {
+		return 0, nil
+	}
+	var n int
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return 0, errors.New("maxAccounts must be null, 0 (unlimited) or a positive integer")
+	}
+	switch {
+	case n == 0:
+		return clashpool.UnlimitedAccounts, nil
+	case n > 0 && n <= clashpool.MaxNodeAccounts:
+		return n, nil
+	default:
+		return 0, errors.New("maxAccounts must be null, 0 (unlimited) or a positive integer")
+	}
+}
+
 func (s *Server) handlePatchClashNode(w http.ResponseWriter, r *http.Request) {
 	coord := s.requireClashCoordinator(w, r)
 	if coord == nil {
@@ -188,21 +230,45 @@ func (s *Server) handlePatchClashNode(w http.ResponseWriter, r *http.Request) {
 	}
 	nodeID := r.PathValue("id")
 	var req struct {
-		Enabled bool `json:"enabled"`
+		Enabled *bool `json:"enabled"`
+		Hidden  *bool `json:"hidden"`
+		// MaxAccounts: null = pool default, 0 = unlimited, N = at most N primary accounts.
+		MaxAccounts json.RawMessage `json:"maxAccounts"`
 	}
 	if !decodeLimitedJSON(w, r, 16<<10, &req) {
 		return
 	}
-	node, err := coord.SetNodeEnabled(r.Context(), nodeID, req.Enabled)
+	patch := clashpool.NodePatch{Enabled: req.Enabled, Hidden: req.Hidden}
+	if len(req.MaxAccounts) > 0 {
+		capacity, err := parseNodeCapacity(req.MaxAccounts)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request", "message": err.Error()})
+			return
+		}
+		patch.MaxAccounts = &capacity
+	}
+	if patch.Enabled == nil && patch.Hidden == nil && patch.MaxAccounts == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":   "invalid_request",
+			"message": "nothing to update: send enabled, hidden and/or maxAccounts",
+		})
+		return
+	}
+	node, err := coord.UpdateNode(r.Context(), nodeID, patch)
 	if err != nil {
 		writeClashError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"nodeId":       node.ID,
 		"enabled":      node.Enabled,
+		"hidden":       node.Hidden,
 		"healthStatus": node.Health,
-	})
+	}
+	if view, ok := coord.EnrichedNode(node.ID); ok {
+		payload["node"] = view
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleBindAccountExit(w http.ResponseWriter, r *http.Request) {
@@ -376,7 +442,11 @@ func mapClashErrorStatus(err error) int {
 		errors.Is(err, stealth.ErrUnknownProfile):
 		return http.StatusNotFound
 	case errors.Is(err, clashpool.ErrExitCapacityExceeded),
-		errors.Is(err, clashpool.ErrDropGuardTriggered):
+		errors.Is(err, clashpool.ErrDropGuardTriggered),
+		errors.Is(err, clashpool.ErrNodeHidden),
+		errors.Is(err, clashpool.ErrExitReserved),
+		errors.Is(err, clashpool.ErrExitShared),
+		errors.Is(err, clashpool.ErrCapacityBelowOccupancy):
 		return http.StatusConflict
 	case errors.Is(err, stealth.ErrBuiltInProfileLock):
 		return http.StatusForbidden

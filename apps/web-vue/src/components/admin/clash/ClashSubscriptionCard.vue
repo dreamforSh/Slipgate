@@ -3,9 +3,12 @@ import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import type { ClashExitNode, ClashSubscription } from "@slipgate/contracts";
 import ConfirmButton from "../../ui/ConfirmButton.vue";
+import CountryFlag from "../../ui/CountryFlag.vue";
 import UiBadge from "../../ui/UiBadge.vue";
 import UiIcon from "../../ui/UiIcon.vue";
+import { countryName } from "../../../lib/countries";
 import { formatRelative, healthTone } from "../../../lib/format";
+import { nodeCountries } from "./nodeFilters";
 
 /** One Clash subscription as a card: source, sync state, node health split, refresh/delete. */
 const props = defineProps<{
@@ -38,6 +41,11 @@ const healthy = computed(() => props.nodes.filter((n) => n.healthStatus === "hea
 const bound = computed(() => props.nodes.reduce((sum, n) => sum + n.boundAccounts, 0));
 const total = computed(() => Math.max(props.nodes.length, props.sub.lastNodeCount));
 const healthyPct = computed(() => (total.value ? Math.round((healthy.value / total.value) * 100) : 0));
+
+/** Where this subscription's exits are: flags with node counts, most common first. */
+const MAX_FLAGS = 7;
+const countries = computed(() => nodeCountries(props.nodes));
+const hiddenCount = computed(() => props.nodes.filter((n) => n.hidden).length);
 </script>
 
 <template>
@@ -81,6 +89,24 @@ const healthyPct = computed(() => (total.value ? Math.round((healthy.value / tot
       <div class="mt-1 h-1.5 overflow-hidden rounded-full bg-surface-2" role="presentation">
         <div class="h-full rounded-full bg-success transition-[width] duration-300" :style="{ width: `${healthyPct}%` }" />
       </div>
+    </div>
+
+    <!-- Exit countries of its nodes -->
+    <div v-if="countries.length" class="mx-4 mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-2xs text-fg-muted">
+      <span
+        v-for="c in countries.slice(0, MAX_FLAGS)"
+        :key="c.code"
+        class="inline-flex items-center gap-1"
+        :title="c.code === 'unknown' ? t('clash.country.unknown') : `${countryName(c.code)} (${c.code})`"
+      >
+        <CountryFlag :code="c.code === 'unknown' ? null : c.code" :size="11" :title="c.code === 'unknown' ? t('clash.country.unknown') : `${countryName(c.code)} (${c.code})`" />
+        <span class="font-mono tabular-nums">{{ c.count }}</span>
+      </span>
+      <span v-if="countries.length > MAX_FLAGS" class="text-fg-subtle">+{{ countries.length - MAX_FLAGS }}</span>
+      <span v-if="hiddenCount" class="ml-auto inline-flex items-center gap-1 text-fg-subtle">
+        <UiIcon name="eye-off" :size="11" />
+        {{ t("clash.hidden.count", { n: hiddenCount }) }}
+      </span>
     </div>
 
     <p class="mx-4 mb-3 mt-3 flex items-center gap-1.5 text-2xs text-fg-subtle" :title="sub.lastSyncAt ?? undefined">

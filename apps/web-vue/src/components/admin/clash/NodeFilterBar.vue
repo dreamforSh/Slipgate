@@ -3,6 +3,8 @@ import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import UiIcon from "../../ui/UiIcon.vue";
 import UiSelect from "../../ui/UiSelect.vue";
+import UiSwitch from "../../ui/UiSwitch.vue";
+import { countryName } from "../../../lib/countries";
 import {
   EMPTY_NODE_FILTER,
   NODE_BIND_FILTERS,
@@ -12,20 +14,31 @@ import {
   type NodeFilter,
   type NodeSortKey,
 } from "./nodeFilters";
+import { PLATFORMS, PLATFORM_META, PLATFORM_STATES } from "./platforms";
 
-/** Search + status / occupancy / type / subscription filters and sorting for exit-node lists. */
-const props = defineProps<{
-  modelValue: NodeFilter;
-  sort: NodeSortKey;
-  dir: "asc" | "desc";
-  /** Proxy types present in the list (lower-case). */
-  types: string[];
-  /** Subscriptions to filter by; omit to hide the subscription filter. */
-  subscriptions?: { id: string; name: string }[];
-  /** Shown / total, for the count label. */
-  shown: number;
-  total: number;
-}>();
+/**
+ * Search + status / occupancy / country / platform / protocol / subscription filters, the
+ * "show hidden nodes" switch and sorting for exit-node lists.
+ */
+const props = withDefaults(
+  defineProps<{
+    modelValue: NodeFilter;
+    sort: NodeSortKey;
+    dir: "asc" | "desc";
+    /** Proxy types present in the list (lower-case). */
+    types: string[];
+    /** Subscriptions to filter by; omit to hide the subscription filter. */
+    subscriptions?: { id: string; name: string }[];
+    /** Exit countries present (from nodeCountries); the filter shows when there are several. */
+    countries?: { code: string; count: number }[];
+    /** How many nodes are hidden: the "show hidden" switch only appears when some are. */
+    hiddenCount?: number;
+    /** Shown / total, for the count label. */
+    shown: number;
+    total: number;
+  }>(),
+  { subscriptions: undefined, countries: () => [], hiddenCount: 0 },
+);
 const emit = defineEmits<{
   (e: "update:modelValue", value: NodeFilter): void;
   (e: "update:sort", value: NodeSortKey): void;
@@ -39,6 +52,13 @@ function set<K extends keyof NodeFilter>(key: K, value: NodeFilter[K]) {
 }
 
 const active = computed(() => nodeFilterActive(props.modelValue));
+const showHidden = computed(() => props.modelValue.visibility !== "visible");
+const countryOptions = computed(() =>
+  props.countries.map((c) => ({
+    value: c.code,
+    label: c.code === "unknown" ? t("clash.country.unknownCount", { n: c.count }) : `${countryName(c.code)} ${c.code} · ${c.count}`,
+  })),
+);
 </script>
 
 <template>
@@ -70,6 +90,29 @@ const active = computed(() => nodeFilterActive(props.modelValue));
       @update:model-value="set('bind', $event as NodeFilter['bind'])"
     >
       <option v-for="b in NODE_BIND_FILTERS" :key="b" :value="b">{{ t(`clash.filters.binds.${b}`) }}</option>
+    </UiSelect>
+    <UiSelect
+      v-if="countryOptions.length > 1 || modelValue.country !== 'all'"
+      :model-value="modelValue.country"
+      class="select input-sm w-auto min-w-[8rem]"
+      :aria-label="t('clash.filters.country')"
+      @update:model-value="set('country', String($event))"
+    >
+      <option value="all">{{ t("clash.filters.allCountries") }}</option>
+      <option v-for="c in countryOptions" :key="c.value" :value="c.value">{{ c.label }}</option>
+    </UiSelect>
+    <UiSelect
+      :model-value="modelValue.platform"
+      class="select input-sm w-auto min-w-[9rem]"
+      :aria-label="t('clash.filters.platform')"
+      @update:model-value="set('platform', String($event))"
+    >
+      <option value="all">{{ t("clash.filters.allPlatforms") }}</option>
+      <optgroup v-for="p in PLATFORMS" :key="p" :label="PLATFORM_META[p].label">
+        <option v-for="s in PLATFORM_STATES" :key="s" :value="`${p}:${s}`">
+          {{ t("clash.filters.platformState", { platform: PLATFORM_META[p].label, state: t(`clash.platforms.states.${s}`) }) }}
+        </option>
+      </optgroup>
     </UiSelect>
     <UiSelect
       v-if="types.length > 1"
@@ -109,6 +152,24 @@ const active = computed(() => nodeFilterActive(props.modelValue));
         @click="emit('update:dir', dir === 'asc' ? 'desc' : 'asc')"
       >
         <UiIcon :name="dir === 'asc' ? 'arrow-up' : 'arrow-down'" :size="13" />
+      </button>
+    </div>
+    <div v-if="hiddenCount > 0 || modelValue.visibility !== 'visible'" class="flex items-center gap-1.5 text-xs text-fg-muted">
+      <UiSwitch
+        :model-value="showHidden"
+        tone="accent"
+        :label="t('clash.filters.showHidden', { n: hiddenCount })"
+        @update:model-value="set('visibility', $event ? 'all' : 'visible')"
+      />
+      <button
+        v-if="showHidden"
+        type="button"
+        class="rounded-full px-2 py-0.5 text-2xs font-medium ring-1 ring-inset transition-colors"
+        :class="modelValue.visibility === 'hidden' ? 'bg-accent/10 text-accent ring-accent/30' : 'text-fg-muted ring-line hover:text-fg'"
+        :aria-pressed="modelValue.visibility === 'hidden'"
+        @click="set('visibility', modelValue.visibility === 'hidden' ? 'all' : 'hidden')"
+      >
+        {{ t("clash.filters.onlyHidden") }}
       </button>
     </div>
     <span class="ml-auto text-2xs text-fg-subtle">{{ t("clash.filters.count", { shown, total }) }}</span>

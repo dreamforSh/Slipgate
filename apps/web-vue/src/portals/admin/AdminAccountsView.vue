@@ -72,7 +72,7 @@ import { usePersistentState } from "../../composables/usePersistentState";
 import { accountStatusLabel, executionModeLabel, formatNumber, formatRelative, formatTokens, formatUsd, PROVIDER_OPTIONS } from "../../lib/format";
 import { useAuthStore } from "../../stores/auth";
 import UiSelect from "../../components/ui/UiSelect.vue";
-import { exitAvailability, modeUsesExit, useExitPool } from "../../components/admin/accounts/exitPool";
+import { modeUsesExit, pickExits, useExitPool } from "../../components/admin/accounts/exitPool";
 
 const { t } = useI18n();
 const route = useRoute();
@@ -104,15 +104,15 @@ const missingExitAccounts = computed(() =>
 );
 const exitAssigning = ref(false);
 
-/** Give each account its own free healthy exit (fastest first); reports how many got one. */
+/**
+ * Give each account a usable exit with room (least loaded, then fastest; never hidden or
+ * VM-reserved exits); reports how many got one.
+ */
 async function assignExits(targets: UpstreamAccount[]) {
   if (!targets.length || exitAssigning.value) return;
   exitAssigning.value = true;
   try {
-    const free = exitPool.nodes
-      .filter((n) => exitAvailability(n, null) === "ok")
-      .sort((a, b) => (a.latencyMs || 1e9) - (b.latencyMs || 1e9))
-      .map((n) => n.nodeId);
+    const free = pickExits(exitPool.nodes, targets.length);
     let bound = 0;
     for (const acc of targets) {
       const nodeId = free.shift();

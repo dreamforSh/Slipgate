@@ -30,7 +30,9 @@ import {
   BindAccountExitRequestSchema,
   ClashExitNodeSchema,
   ClashOutboundTestRequestSchema,
+  ClashPlatformCheckRequestSchema,
   ClashProbeRequestSchema,
+  UpdateClashNodeRequestSchema,
   coerceTurnSettlementInput,
   CreateAccountRequestSchema,
   CreateApiKeyRequestSchema,
@@ -170,6 +172,12 @@ const AdminCreditUserSchema = z.object({
   reason: z.string().trim().min(1).max(120).default("admin_manual_credit"),
 });
 
+const SAMPLE_CHECKED_AT = new Date().toISOString();
+/** Standalone-mode platform results: [platform, status, reason]. */
+function sampleChecks(exitIp: string, rows: [string, "available" | "restricted" | "unknown", string][]) {
+  return rows.map(([platform, status, reason]) => ({ platform, status, reason, exitIp, checkedAt: SAMPLE_CHECKED_AT }));
+}
+
 const SAMPLE_CLASH_NODES: ClashExitNode[] = [
   ClashExitNodeSchema.parse({
     nodeId: "node-tokyo-01",
@@ -183,6 +191,18 @@ const SAMPLE_CLASH_NODES: ClashExitNode[] = [
     driftUnconfirmed: false,
     boundAccounts: 1,
     maxAccounts: 1,
+    capacityMode: "default",
+    exitAccounts: 1,
+    freeSlots: 0,
+    countryCode: "JP",
+    countrySource: "exit",
+    countryCheckedAtIso: SAMPLE_CHECKED_AT,
+    platformChecks: sampleChecks("203.0.113.11", [
+      ["openai", "available", "api_reachable"],
+      ["anthropic", "available", "api_reachable"],
+      ["gemini", "available", "google_country:JPN"],
+      ["xai", "available", "api_reachable"],
+    ]),
   }),
   ClashExitNodeSchema.parse({
     nodeId: "node-sg-02",
@@ -196,6 +216,68 @@ const SAMPLE_CLASH_NODES: ClashExitNode[] = [
     driftUnconfirmed: false,
     boundAccounts: 0,
     maxAccounts: 1,
+    capacityMode: "default",
+    exitAccounts: 0,
+    freeSlots: 1,
+    countryCode: "SG",
+    countrySource: "exit",
+    countryCheckedAtIso: SAMPLE_CHECKED_AT,
+    platformChecks: sampleChecks("198.51.100.24", [
+      ["openai", "available", "api_reachable"],
+      ["anthropic", "restricted", "request_not_allowed"],
+      ["gemini", "unknown", "google_consent_or_sorry"],
+      ["xai", "available", "api_reachable"],
+    ]),
+  }),
+  ClashExitNodeSchema.parse({
+    nodeId: "node-us-03",
+    subscriptionId: "sub-primary",
+    name: "🇺🇸 Los Angeles 03",
+    proxySlotId: "slot-20003",
+    listenerPort: 20003,
+    exitIp: "198.51.100.31",
+    latencyMs: 152,
+    healthStatus: "healthy",
+    driftUnconfirmed: false,
+    boundAccounts: 3,
+    maxAccounts: 0,
+    capacityMode: "unlimited",
+    exitAccounts: 3,
+    freeSlots: -1,
+    countryCode: "US",
+    countrySource: "exit",
+    countryCheckedAtIso: SAMPLE_CHECKED_AT,
+    platformChecks: sampleChecks("198.51.100.31", [
+      ["openai", "available", "api_reachable"],
+      ["anthropic", "available", "api_reachable"],
+      ["gemini", "available", "google_country:USA"],
+      ["xai", "available", "api_reachable"],
+    ]),
+  }),
+  ClashExitNodeSchema.parse({
+    nodeId: "node-hk-04",
+    subscriptionId: "sub-primary",
+    name: "香港 HKT 04",
+    proxySlotId: "slot-20004",
+    listenerPort: 20004,
+    exitIp: "203.0.113.44",
+    latencyMs: 61,
+    healthStatus: "healthy",
+    driftUnconfirmed: false,
+    boundAccounts: 0,
+    maxAccounts: 2,
+    capacityMode: "limit",
+    exitAccounts: 0,
+    freeSlots: 2,
+    hidden: true,
+    countryCode: "HK",
+    countrySource: "name",
+    platformChecks: sampleChecks("203.0.113.44", [
+      ["openai", "restricted", "unsupported_country"],
+      ["anthropic", "restricted", "request_not_allowed"],
+      ["gemini", "restricted", "google_country:HKG"],
+      ["xai", "available", "api_reachable"],
+    ]),
   }),
 ];
 
@@ -2500,6 +2582,48 @@ export function createBffApp(options: BffAppOptions = {}): Hono<AuthEnv> {
     }
   });
 
+  // AI platform availability through each exit; slipgate-net runs the probes through the nodes.
+  app.post("/api/v1/admin/clash/nodes/platform-check", async (c) => {
+    let rawBody: unknown = {};
+    const text = await c.req.text();
+    if (text.trim().length > 0) {
+      try {
+        rawBody = JSON.parse(text);
+      } catch {
+        return c.json({ error: "invalid_request", message: "Malformed JSON request body" }, 400);
+      }
+    }
+    const parsed = ClashPlatformCheckRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: "invalid_request", issues: parsed.error.issues }, 400);
+    }
+    try {
+      const forwarded = await forwardNetInternal("/internal/net/clash/nodes/platform-check", {
+        method: "POST",
+        body: parsed.data,
+        timeoutMs: 150_000,
+      });
+      if (forwarded.configured) {
+        return c.json(forwarded.payload, forwarded.status);
+      }
+      const wanted = new Set(parsed.data.nodeIds);
+      const results = SAMPLE_CLASH_NODES.filter((n) => wanted.size === 0 || wanted.has(n.nodeId)).map((n) => ({
+        nodeId: n.nodeId,
+        name: n.name,
+        checks: n.platformChecks ?? [],
+      }));
+      return c.json({ results });
+    } catch (err) {
+      return c.json(
+        {
+          error: "net_supervisor_unreachable",
+          message: err instanceof Error ? err.message : String(err),
+        },
+        502,
+      );
+    }
+  });
+
   app.post("/api/v1/admin/clash/nodes/:id/confirm-drift", async (c) => {
     const id = encodeURIComponent(c.req.param("id"));
     try {
@@ -2521,11 +2645,11 @@ export function createBffApp(options: BffAppOptions = {}): Hono<AuthEnv> {
     }
   });
 
+  // Any subset of { enabled, hidden, maxAccounts (null = pool default, 0 = unlimited, N) }.
   app.patch("/api/v1/admin/clash/nodes/:id", async (c) => {
     const id = encodeURIComponent(c.req.param("id"));
     const raw = await readJsonBody(c.req.raw);
-    const bodySchema = z.object({ enabled: z.boolean() });
-    const parsed = bodySchema.safeParse(raw);
+    const parsed = UpdateClashNodeRequestSchema.safeParse(raw);
     if (!parsed.success) {
       return c.json({ error: "invalid_request", issues: parsed.error.issues }, 400);
     }
@@ -2537,7 +2661,8 @@ export function createBffApp(options: BffAppOptions = {}): Hono<AuthEnv> {
       if (forwarded.configured) {
         return c.json(forwarded.payload, forwarded.status);
       }
-      return c.json({ nodeId: c.req.param("id"), enabled: parsed.data.enabled });
+      // Standalone mode keeps no state: echo the accepted change.
+      return c.json({ nodeId: c.req.param("id"), ...parsed.data });
     } catch (err) {
       return c.json(
         {

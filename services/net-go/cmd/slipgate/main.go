@@ -323,15 +323,17 @@ func run(cfg config.Config, build buildInfo, logFwd *syslogfwd.Forwarder, logger
 
 	stealthDialer := stealth.NewAccountDialer(pool)
 	clashCoord := clashpool.NewCoordinator(clashpool.CoordinatorOptions{
-		Manager:              pool,
-		Runtime:              clashRT,
-		Store:                netStore,
-		Stealth:              stealth.NewCoordinatorAdapter(stealthDialer),
-		Logger:               logger,
-		ProbeURL:             cfg.ClashProbeURL,
-		IPEchoURL:            cfg.ClashIPEchoURL,
-		ProbeIntervalSec:     cfg.ClashProbeIntervalSec,
-		AllowLoopbackServers: cfg.AllowPrivateUpstreams,
+		Manager:                  pool,
+		Runtime:                  clashRT,
+		Store:                    netStore,
+		Stealth:                  stealth.NewCoordinatorAdapter(stealthDialer),
+		Logger:                   logger,
+		ProbeURL:                 cfg.ClashProbeURL,
+		IPEchoURL:                cfg.ClashIPEchoURL,
+		ProbeIntervalSec:         cfg.ClashProbeIntervalSec,
+		AllowLoopbackServers:     cfg.AllowPrivateUpstreams,
+		GeoTraceURLs:             cfg.ClashGeoTraceURLs,
+		PlatformCheckIntervalSec: cfg.ClashPlatformCheckIntervalSec,
 	})
 	if err := clashCoord.Bootstrap(rootCtx); err != nil {
 		if !cfg.AllowDegraded {

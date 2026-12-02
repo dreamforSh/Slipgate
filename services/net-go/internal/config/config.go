@@ -30,12 +30,19 @@ type Config struct {
 	JWTSecret string
 	// AllowInsecureSecrets (SLIPGATE_ALLOW_INSECURE_SECRETS) lets weak secrets through with a
 	// warning. Local development only.
-	AllowInsecureSecrets   bool
-	ClashMode              string
-	ClashDataDir           string
-	ClashProbeURL          string
-	ClashIPEchoURL         string
-	ClashProbeIntervalSec  int
+	AllowInsecureSecrets  bool
+	ClashMode             string
+	ClashDataDir          string
+	ClashProbeURL         string
+	ClashIPEchoURL        string
+	ClashProbeIntervalSec int
+	// ClashPlatformCheckIntervalSec (SLIPGATE_CLASH_PLATFORM_CHECK_INTERVAL_SEC) re-checks AI
+	// platform availability through every active exit on a schedule; 0 (default) = manual only,
+	// other values are raised to at least 600.
+	ClashPlatformCheckIntervalSec int
+	// ClashGeoTraceURLs (SLIPGATE_CLASH_GEO_TRACE_URLS, comma-separated) are the /cdn-cgi/trace
+	// endpoints asked for the exit country through each node; nil = built-in, "off" disables.
+	ClashGeoTraceURLs      []string
 	ClashPortMin           int
 	ClashPortMax           int
 	MaxAccountsPerExit     int
@@ -135,49 +142,68 @@ func LoadFromEnv() Config {
 	if probeInterval < 0 {
 		probeInterval = 0
 	}
+	platformInterval := envInt("SLIPGATE_CLASH_PLATFORM_CHECK_INTERVAL_SEC", 0)
+	if platformInterval < 0 {
+		platformInterval = 0
+	} else if platformInterval > 0 && platformInterval < 600 {
+		platformInterval = 600
+	}
+	var geoTraceURLs []string
+	if raw := strings.TrimSpace(os.Getenv("SLIPGATE_CLASH_GEO_TRACE_URLS")); raw != "" {
+		geoTraceURLs = []string{}
+		if !strings.EqualFold(raw, "off") {
+			for _, u := range strings.Split(raw, ",") {
+				if u = strings.TrimSpace(u); u != "" {
+					geoTraceURLs = append(geoTraceURLs, u)
+				}
+			}
+		}
+	}
 
 	return Config{
-		ListenAddr:              envString("SLIPGATE_LISTEN_ADDR", ":8080"),
-		InternalListenAddr:      envString("SLIPGATE_INTERNAL_LISTEN_ADDR", "127.0.0.1:19083"),
-		CoreIPC:                 envString("SLIPGATE_CORE_IPC", "127.0.0.1:19081"),
-		BFFAddr:                 envString("SLIPGATE_BFF_ADDR", "127.0.0.1:19082"),
-		Supervise:               envBool("SLIPGATE_SUPERVISE", true),
-		AllowDegraded:           envBool("SLIPGATE_ALLOW_DEGRADED", false),
-		CoreBin:                 envString("SLIPGATE_CORE_BIN", ResolveSiblingBinary("slipgate-core")),
-		BFFBin:                  envString("SLIPGATE_BFF_BIN", ResolveSiblingBinary("slipgate-bff")),
-		DatabaseURL:             strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		VaultSecret:             envString("SLIPGATE_VAULT_SECRET", DevVaultSecret),
-		JWTSecret:               strings.TrimSpace(os.Getenv("SLIPGATE_JWT_SECRET")),
-		AllowInsecureSecrets:    envBool("SLIPGATE_ALLOW_INSECURE_SECRETS", false),
-		ClashMode:               clashMode,
-		ClashDataDir:            envString("SLIPGATE_CLASH_DATA_DIR", defaultClashDir),
-		ClashProbeURL:           envString("SLIPGATE_CLASH_PROBE_URL", "https://www.gstatic.com/generate_204"),
-		ClashIPEchoURL:          envString("SLIPGATE_CLASH_IP_ECHO_URL", "https://api.ipify.org?format=json"),
-		ClashProbeIntervalSec:   probeInterval,
-		VMDataDir:               envString("SLIPGATE_VM_DATA_DIR", defaultVMDir),
-		GuestdBin:               envString("SLIPGATE_GUESTD_BIN", defaultGuestd),
-		ClashPortMin:            envInt("SLIPGATE_CLASH_PORT_MIN", 20000),
-		ClashPortMax:            envInt("SLIPGATE_CLASH_PORT_MAX", 24999),
-		MaxAccountsPerExit:      envInt("SLIPGATE_MAX_ACCOUNTS_PER_EXIT_IP", 1),
-		DevUIURL:                strings.TrimSpace(os.Getenv("SLIPGATE_DEV_UI_URL")),
-		Mode:                    mode,
-		DevSyncMode:             syncMode,
-		DevSyncIntervalSec:      interval,
-		AutoRestartAfterUpdate:  envBool("SLIPGATE_AUTO_RESTART_AFTER_UPDATE", true),
-		DrainTimeoutSec:         drainTimeout,
-		StartupReadyTimeoutSec:  readyTimeout,
-		RestartHealthTimeoutSec: healthTimeout,
-		UpdateRepo:              envString("SLIPGATE_UPDATE_REPO", "dreamforSh/Slipgate"),
-		UpdateBranch:            envString("SLIPGATE_UPDATE_BRANCH", "main"),
-		GitRepoDir:              strings.TrimSpace(os.Getenv("SLIPGATE_GIT_REPO_DIR")),
-		HotUpdateDir:            envString("SLIPGATE_HOTUPDATE_DIR", defaultHotDir),
-		WebUIDir:                strings.TrimSpace(os.Getenv("SLIPGATE_WEBUI_DIR")),
-		GitHubToken:             ghToken,
-		InternalToken:           internalToken,
-		TrustedProxies:          strings.TrimSpace(os.Getenv("SLIPGATE_TRUSTED_PROXIES")),
-		AllowPrivateUpstreams:   envBool("SLIPGATE_ALLOW_PRIVATE_UPSTREAMS", false),
-		UpstreamHeaderTimeout:   envSeconds("SLIPGATE_UPSTREAM_HEADER_TIMEOUT_SEC", 600),
-		UpstreamIdleTimeout:     envSeconds("SLIPGATE_UPSTREAM_IDLE_TIMEOUT_SEC", 300),
+		ListenAddr:                    envString("SLIPGATE_LISTEN_ADDR", ":8080"),
+		InternalListenAddr:            envString("SLIPGATE_INTERNAL_LISTEN_ADDR", "127.0.0.1:19083"),
+		CoreIPC:                       envString("SLIPGATE_CORE_IPC", "127.0.0.1:19081"),
+		BFFAddr:                       envString("SLIPGATE_BFF_ADDR", "127.0.0.1:19082"),
+		Supervise:                     envBool("SLIPGATE_SUPERVISE", true),
+		AllowDegraded:                 envBool("SLIPGATE_ALLOW_DEGRADED", false),
+		CoreBin:                       envString("SLIPGATE_CORE_BIN", ResolveSiblingBinary("slipgate-core")),
+		BFFBin:                        envString("SLIPGATE_BFF_BIN", ResolveSiblingBinary("slipgate-bff")),
+		DatabaseURL:                   strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		VaultSecret:                   envString("SLIPGATE_VAULT_SECRET", DevVaultSecret),
+		JWTSecret:                     strings.TrimSpace(os.Getenv("SLIPGATE_JWT_SECRET")),
+		AllowInsecureSecrets:          envBool("SLIPGATE_ALLOW_INSECURE_SECRETS", false),
+		ClashMode:                     clashMode,
+		ClashDataDir:                  envString("SLIPGATE_CLASH_DATA_DIR", defaultClashDir),
+		ClashProbeURL:                 envString("SLIPGATE_CLASH_PROBE_URL", "https://www.gstatic.com/generate_204"),
+		ClashIPEchoURL:                envString("SLIPGATE_CLASH_IP_ECHO_URL", "https://api.ipify.org?format=json"),
+		ClashProbeIntervalSec:         probeInterval,
+		ClashPlatformCheckIntervalSec: platformInterval,
+		ClashGeoTraceURLs:             geoTraceURLs,
+		VMDataDir:                     envString("SLIPGATE_VM_DATA_DIR", defaultVMDir),
+		GuestdBin:                     envString("SLIPGATE_GUESTD_BIN", defaultGuestd),
+		ClashPortMin:                  envInt("SLIPGATE_CLASH_PORT_MIN", 20000),
+		ClashPortMax:                  envInt("SLIPGATE_CLASH_PORT_MAX", 24999),
+		MaxAccountsPerExit:            envInt("SLIPGATE_MAX_ACCOUNTS_PER_EXIT_IP", 1),
+		DevUIURL:                      strings.TrimSpace(os.Getenv("SLIPGATE_DEV_UI_URL")),
+		Mode:                          mode,
+		DevSyncMode:                   syncMode,
+		DevSyncIntervalSec:            interval,
+		AutoRestartAfterUpdate:        envBool("SLIPGATE_AUTO_RESTART_AFTER_UPDATE", true),
+		DrainTimeoutSec:               drainTimeout,
+		StartupReadyTimeoutSec:        readyTimeout,
+		RestartHealthTimeoutSec:       healthTimeout,
+		UpdateRepo:                    envString("SLIPGATE_UPDATE_REPO", "dreamforSh/Slipgate"),
+		UpdateBranch:                  envString("SLIPGATE_UPDATE_BRANCH", "main"),
+		GitRepoDir:                    strings.TrimSpace(os.Getenv("SLIPGATE_GIT_REPO_DIR")),
+		HotUpdateDir:                  envString("SLIPGATE_HOTUPDATE_DIR", defaultHotDir),
+		WebUIDir:                      strings.TrimSpace(os.Getenv("SLIPGATE_WEBUI_DIR")),
+		GitHubToken:                   ghToken,
+		InternalToken:                 internalToken,
+		TrustedProxies:                strings.TrimSpace(os.Getenv("SLIPGATE_TRUSTED_PROXIES")),
+		AllowPrivateUpstreams:         envBool("SLIPGATE_ALLOW_PRIVATE_UPSTREAMS", false),
+		UpstreamHeaderTimeout:         envSeconds("SLIPGATE_UPSTREAM_HEADER_TIMEOUT_SEC", 600),
+		UpstreamIdleTimeout:           envSeconds("SLIPGATE_UPSTREAM_IDLE_TIMEOUT_SEC", 300),
 	}
 }
 

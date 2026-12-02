@@ -20,7 +20,8 @@ import { useI18n } from "vue-i18n";
 import { RouterLink } from "vue-router";
 import BarList, { type BarListItem } from "../../components/charts/BarList.vue";
 import ModelDistributionCard from "../../components/admin/dashboard/ModelDistributionCard.vue";
-import { nodeStatus, type NodeStatus } from "../../components/admin/clash/nodeFilters";
+import { nodeCapLabel, nodeStatus, type NodeStatus } from "../../components/admin/clash/nodeFilters";
+import CountryFlag from "../../components/ui/CountryFlag.vue";
 import TrendChart, { type TrendSeries } from "../../components/charts/TrendChart.vue";
 import ConfirmButton from "../../components/ui/ConfirmButton.vue";
 import EmptyState from "../../components/ui/EmptyState.vue";
@@ -995,13 +996,14 @@ onBeforeUnmount(() => window.clearInterval(refreshTimer));
           </div>
           <ul class="divide-y divide-line/70 border-t border-line/70">
             <li v-for="node in nodesToWatch" :key="node.nodeId" class="flex items-center gap-3 px-5 py-2.5">
+              <CountryFlag :code="node.countryCode" :source="node.countrySource" :size="12" />
               <div class="min-w-0 flex-1">
                 <p class="truncate text-sm font-medium text-fg">{{ node.name }}</p>
                 <p class="mt-0.5 truncate font-mono text-2xs text-fg-subtle">
                   {{ node.exitIp || t("dashboard.clash.notProbed") }}<template v-if="node.latencyMs > 0"> · {{ node.latencyMs }}ms</template>
                 </p>
               </div>
-              <span class="font-mono text-2xs tabular-nums text-fg-subtle" :title="t('dashboard.nodes.occupancy')">{{ node.boundAccounts }}/{{ node.maxAccounts }}</span>
+              <span class="font-mono text-2xs tabular-nums text-fg-subtle" :title="t('dashboard.nodes.occupancy')">{{ node.boundAccounts }}/{{ nodeCapLabel(node) }}</span>
               <UiBadge :tone="healthTone(node.healthStatus)" dot>
                 {{ node.driftUnconfirmed ? t("dashboard.nodes.driftShort") : node.enabled === false ? t("dashboard.nodes.disabled") : healthLabel(node.healthStatus) }}
               </UiBadge>

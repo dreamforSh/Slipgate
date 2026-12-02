@@ -134,10 +134,24 @@ type ProbeOutcome struct {
 	LatencyMS        uint32 `json:"latencyMs"`
 	Health           string `json:"healthStatus"`
 	DriftUnconfirmed bool   `json:"driftUnconfirmed"`
+	CountryCode      string `json:"countryCode,omitempty"`
 	Error            string `json:"error,omitempty"`
 }
 
-// EnrichedNode combines Node metadata with live bound-account count for UI/API serialization.
+// Capacity modes reported per node.
+const (
+	CapacityModeDefault   = "default"
+	CapacityModeUnlimited = "unlimited"
+	CapacityModeLimit     = "limit"
+)
+
+// Country sources reported per node.
+const (
+	CountrySourceExit = "exit" // looked up through the node's own exit
+	CountrySourceName = "name" // parsed from the node name (fallback)
+)
+
+// EnrichedNode combines Node metadata with live capacity, country and platform data for UI/API serialization.
 type EnrichedNode struct {
 	NodeID           string `json:"nodeId"`
 	SubscriptionID   string `json:"subscriptionId"`
@@ -148,14 +162,39 @@ type EnrichedNode struct {
 	LatencyMS        uint32 `json:"latencyMs"`
 	HealthStatus     string `json:"healthStatus"`
 	DriftUnconfirmed bool   `json:"driftUnconfirmed"`
-	BoundAccounts    int    `json:"boundAccounts"`
-	MaxAccounts      int    `json:"maxAccounts"`
-	ProxyType        string `json:"proxyType,omitempty"`
-	Server           string `json:"server,omitempty"`
-	ServerPort       int    `json:"serverPort,omitempty"`
-	Enabled          bool   `json:"enabled"`
-	LastProbedAtIso  string `json:"lastProbedAtIso,omitempty"`
-	LastError        string `json:"lastError,omitempty"`
+	// BoundAccounts counts every account bound to this node (shadow followers included).
+	BoundAccounts int `json:"boundAccounts"`
+	// MaxAccounts is the node's effective cap on primary accounts sharing its exit IP (0 = unlimited).
+	MaxAccounts int `json:"maxAccounts"`
+	// CapacityMode says where MaxAccounts comes from: the pool default, unlimited, or the node's limit.
+	CapacityMode string `json:"capacityMode"`
+	// ExitAccounts counts primary accounts on this exit IP across all nodes (what the cap limits).
+	ExitAccounts int `json:"exitAccounts"`
+	// FreeSlots is how many more primary accounts the node can take now (-1 = unlimited).
+	FreeSlots int `json:"freeSlots"`
+	// ReservedBy is the account whose VM slot holds this exit exclusively.
+	ReservedBy      string `json:"reservedBy,omitempty"`
+	Hidden          bool   `json:"hidden"`
+	ProxyType       string `json:"proxyType,omitempty"`
+	Server          string `json:"server,omitempty"`
+	ServerPort      int    `json:"serverPort,omitempty"`
+	Enabled         bool   `json:"enabled"`
+	LastProbedAtIso string `json:"lastProbedAtIso,omitempty"`
+	LastError       string `json:"lastError,omitempty"`
+	// CountryCode is the ISO 3166-1 alpha-2 exit country ("" = unknown), from CountrySource.
+	CountryCode   string `json:"countryCode,omitempty"`
+	CountrySource string `json:"countrySource,omitempty"`
+	// CountryCheckedAtIso is when the exit country was last looked up through the node.
+	CountryCheckedAtIso string          `json:"countryCheckedAtIso,omitempty"`
+	PlatformChecks      []PlatformCheck `json:"platformChecks"`
+}
+
+// NodePatch holds the optional fields of a node update. MaxAccounts uses the Node.MaxAccounts
+// encoding (0 = pool default, UnlimitedAccounts, N > 0).
+type NodePatch struct {
+	Enabled     *bool
+	Hidden      *bool
+	MaxAccounts *int
 }
 
 // PoolOverview aggregates full Clash & uTLS runtime state for the admin console.
@@ -166,9 +205,14 @@ type PoolOverview struct {
 	Bindings      []AccountBindingRecord `json:"bindings"`
 	Profiles      []TLSProfile           `json:"profiles"`
 	Policy        struct {
+		// MaxAccountsPerExitIP is the default cap of nodes without their own capacity.
 		MaxAccountsPerExitIP int     `json:"maxAccountsPerExitIp"`
 		FailClosed           bool    `json:"failClosed"`
 		DropGuardThreshold   float64 `json:"dropGuardThreshold"`
+		// Platforms lists the AI platforms checked through each exit.
+		Platforms []string `json:"platforms"`
+		// PlatformCheckIntervalSec is the scheduled re-check period (0 = manual only).
+		PlatformCheckIntervalSec int `json:"platformCheckIntervalSec"`
 	} `json:"policy"`
 }
 
@@ -184,6 +228,16 @@ type CoordinatorOptions struct {
 	ProbeIntervalSec     int
 	AllowLoopbackServers bool
 	HTTPClient           *http.Client
+	// NodeHTTP sends exit-intelligence requests (country trace, platform checks) through a node's
+	// local SOCKS5 listener; nil uses a plain SOCKS5h HTTP client.
+	NodeHTTP NodeHTTPDoer
+	// GeoTraceURLs are Cloudflare-style /cdn-cgi/trace endpoints tried in order for the exit
+	// country (loc=); nil uses the defaults, an empty non-nil slice disables the lookup.
+	GeoTraceURLs []string
+	// PlatformCheckIntervalSec schedules AI platform re-checks of every active node (0 = manual only).
+	PlatformCheckIntervalSec int
+	// PlatformProbes overrides the platform probe set (tests); nil uses DefaultPlatformProbes.
+	PlatformProbes []PlatformProbe
 }
 
 // Coordinator ties together clashpool.Manager, embedded mihomo Runtime, NetStore, and StealthDialer.
@@ -198,6 +252,11 @@ type Coordinator struct {
 	probeIntervalSec int
 	allowLoopback    bool
 	httpClient       *http.Client
+
+	nodeHTTP                 NodeHTTPDoer
+	geoTraceURLs             []string
+	platformCheckIntervalSec int
+	platformProbes           []PlatformProbe
 
 	reconcileMu    sync.Mutex
 	syncMu         sync.Mutex
@@ -238,19 +297,35 @@ func NewCoordinator(opts CoordinatorOptions) *Coordinator {
 	if rt == nil {
 		rt = clashcore.DisabledRuntime{}
 	}
+	nodeHTTP := opts.NodeHTTP
+	if nodeHTTP == nil {
+		nodeHTTP = SOCKSNodeHTTP
+	}
+	geoTraceURLs := opts.GeoTraceURLs
+	if geoTraceURLs == nil {
+		geoTraceURLs = DefaultGeoTraceURLs
+	}
+	platformProbes := opts.PlatformProbes
+	if platformProbes == nil {
+		platformProbes = DefaultPlatformProbes()
+	}
 
 	return &Coordinator{
-		mgr:              opts.Manager,
-		rt:               rt,
-		store:            store,
-		stealth:          opts.Stealth,
-		logger:           logger,
-		probeURL:         probeURL,
-		ipEchoURL:        ipEchoURL,
-		probeIntervalSec: opts.ProbeIntervalSec,
-		allowLoopback:    allowLoopback,
-		httpClient:       httpCli,
-		lastConnSamples:  make(map[string][2]int64),
+		mgr:                      opts.Manager,
+		rt:                       rt,
+		store:                    store,
+		stealth:                  opts.Stealth,
+		logger:                   logger,
+		probeURL:                 probeURL,
+		ipEchoURL:                ipEchoURL,
+		probeIntervalSec:         opts.ProbeIntervalSec,
+		allowLoopback:            allowLoopback,
+		httpClient:               httpCli,
+		nodeHTTP:                 nodeHTTP,
+		geoTraceURLs:             slices.Clone(geoTraceURLs),
+		platformCheckIntervalSec: max(0, opts.PlatformCheckIntervalSec),
+		platformProbes:           platformProbes,
+		lastConnSamples:          make(map[string][2]int64),
 	}
 }
 
@@ -339,6 +414,28 @@ func (c *Coordinator) StartBackgroundTasks(ctx context.Context) {
 			}
 		}
 	}()
+
+	if c.platformCheckIntervalSec > 0 {
+		go c.runScheduledPlatformChecks(ctx, time.Duration(c.platformCheckIntervalSec)*time.Second)
+	}
+}
+
+// runScheduledPlatformChecks re-checks AI platform availability of every active node on a timer,
+// starting a few minutes after boot so the first exit probes have settled.
+func (c *Coordinator) runScheduledPlatformChecks(ctx context.Context, every time.Duration) {
+	timer := time.NewTimer(min(every, 3*time.Minute))
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		if _, err := c.CheckPlatforms(ctx, nil); err != nil && ctx.Err() == nil {
+			c.logger.Printf("[clashpool] scheduled platform check warning: %v", err)
+		}
+		timer.Reset(every)
+	}
 }
 
 // RuntimeStatusSnapshot reports the current state of the mihomo core runtime.
@@ -388,37 +485,21 @@ func (c *Coordinator) Overview(ctx context.Context) (PoolOverview, error) {
 	out.Policy.MaxAccountsPerExitIP = c.mgr.maxAccountsPerExit
 	out.Policy.FailClosed = true
 	out.Policy.DropGuardThreshold = c.mgr.dropGuardThreshold
+	out.Policy.Platforms = make([]string, 0, len(c.platformProbes))
+	for _, p := range c.platformProbes {
+		out.Policy.Platforms = append(out.Policy.Platforms, p.Platform)
+	}
+	out.Policy.PlatformCheckIntervalSec = c.platformCheckIntervalSec
 	return out, nil
 }
 
 // EnrichedNodes converts current Manager nodes into sorted API views.
 func (c *Coordinator) EnrichedNodes() []EnrichedNode {
 	raw := c.mgr.Snapshot()
+	capacity := c.mgr.Capacity()
 	out := make([]EnrichedNode, 0, len(raw))
 	for _, n := range raw {
-		var probedISO string
-		if n.LastProbedAt != nil {
-			probedISO = n.LastProbedAt.UTC().Format(time.RFC3339)
-		}
-		out = append(out, EnrichedNode{
-			NodeID:           n.ID,
-			SubscriptionID:   n.SubscriptionID,
-			Name:             n.Name,
-			ProxySlotID:      n.ProxySlotID,
-			ListenerPort:     n.ListenerPort,
-			ExitIP:           n.ExitIP,
-			LatencyMS:        n.LatencyMS,
-			HealthStatus:     string(n.Health),
-			DriftUnconfirmed: n.DriftUnconfirmed,
-			BoundAccounts:    c.mgr.BoundCount(n.ID),
-			MaxAccounts:      c.mgr.maxAccountsPerExit,
-			ProxyType:        n.ProxyType,
-			Server:           n.Server,
-			ServerPort:       n.ServerPort,
-			Enabled:          n.Enabled,
-			LastProbedAtIso:  probedISO,
-			LastError:        n.LastError,
-		})
+		out = append(out, c.enrich(n, capacity[n.ID]))
 	}
 	slices.SortFunc(out, func(a, b EnrichedNode) int {
 		if a.ListenerPort != b.ListenerPort {
@@ -427,6 +508,72 @@ func (c *Coordinator) EnrichedNodes() []EnrichedNode {
 		return strings.Compare(a.NodeID, b.NodeID)
 	})
 	return out
+}
+
+// EnrichedNode returns the API view of a single node.
+func (c *Coordinator) EnrichedNode(nodeID string) (EnrichedNode, bool) {
+	n, ok := c.mgr.GetNode(nodeID)
+	if !ok {
+		return EnrichedNode{}, false
+	}
+	return c.enrich(n, c.mgr.Capacity()[nodeID]), true
+}
+
+func (c *Coordinator) enrich(n Node, info CapacityInfo) EnrichedNode {
+	var probedISO string
+	if n.LastProbedAt != nil {
+		probedISO = n.LastProbedAt.UTC().Format(time.RFC3339)
+	}
+	mode := CapacityModeDefault
+	switch {
+	case n.MaxAccounts == UnlimitedAccounts:
+		mode = CapacityModeUnlimited
+	case n.MaxAccounts > 0:
+		mode = CapacityModeLimit
+	}
+	country, source := n.ExitCountry, CountrySourceExit
+	if country == "" {
+		country, source = CountryFromName(n.Name), CountrySourceName
+	}
+	if country == "" {
+		source = ""
+	}
+	var countryISO string
+	if n.ExitCountryAt != nil {
+		countryISO = n.ExitCountryAt.UTC().Format(time.RFC3339)
+	}
+	checks := slices.Clone(n.PlatformChecks)
+	if checks == nil {
+		checks = []PlatformCheck{}
+	}
+	return EnrichedNode{
+		NodeID:              n.ID,
+		SubscriptionID:      n.SubscriptionID,
+		Name:                n.Name,
+		ProxySlotID:         n.ProxySlotID,
+		ListenerPort:        n.ListenerPort,
+		ExitIP:              n.ExitIP,
+		LatencyMS:           n.LatencyMS,
+		HealthStatus:        string(n.Health),
+		DriftUnconfirmed:    n.DriftUnconfirmed,
+		BoundAccounts:       info.Bound,
+		MaxAccounts:         info.Limit,
+		CapacityMode:        mode,
+		ExitAccounts:        info.ExitAccounts,
+		FreeSlots:           info.FreeSlots,
+		ReservedBy:          info.ReservedBy,
+		Hidden:              n.Hidden,
+		ProxyType:           n.ProxyType,
+		Server:              n.Server,
+		ServerPort:          n.ServerPort,
+		Enabled:             n.Enabled,
+		LastProbedAtIso:     probedISO,
+		LastError:           n.LastError,
+		CountryCode:         country,
+		CountrySource:       source,
+		CountryCheckedAtIso: countryISO,
+		PlatformChecks:      checks,
+	}
 }
 
 // CreateSubscription persists a new Clash subscription (and optionally triggers an initial sync).
@@ -695,6 +842,9 @@ func (c *Coordinator) ProbeNodes(ctx context.Context, nodeIDs []string, verifyEx
 		latency uint32
 		errMsg  string
 		success bool
+		// Exit country looked up through the node when its exit IP is new or the lookup is due.
+		geoAttempted bool
+		geoCountry   string
 	}
 
 	results := make([]rawResult, len(targets))
@@ -729,6 +879,13 @@ func (c *Coordinator) ProbeNodes(ctx context.Context, nodeIDs []string, verifyEx
 				if r.latency == 0 {
 					r.latency = echoMS
 				}
+				if c.needsGeoLookup(n, ip, time.Now()) {
+					r.geoAttempted = true
+					r.geoCountry, _ = c.lookupExitCountry(ctx, nodeDialTarget(n))
+					if r.geoCountry == "" && n.ExitCountryIP == ip {
+						r.geoCountry = n.ExitCountry // keep the last good answer for this IP
+					}
+				}
 			}
 
 			r.success = true
@@ -761,9 +918,19 @@ func (c *Coordinator) ProbeNodes(ctx context.Context, nodeIDs []string, verifyEx
 
 		updated, _ := c.mgr.GetNode(r.node.ID)
 		_ = c.store.UpdateNodeRuntime(ctx, updated)
+		if r.success && r.geoAttempted {
+			if withGeo, err := c.mgr.SetNodeExitCountry(r.node.ID, r.geoCountry, r.exitIP, now); err == nil {
+				updated = withGeo
+				_ = c.store.UpdateNodeExitCountry(ctx, withGeo)
+			}
+		}
 
 		if updated.Health == HealthCircuitOpen || updated.DriftUnconfirmed {
 			trippedListeners = append(trippedListeners, clashcore.ListenerName(updated.ID))
+		}
+		country := updated.ExitCountry
+		if country == "" {
+			country = CountryFromName(updated.Name)
 		}
 		outcomes = append(outcomes, ProbeOutcome{
 			NodeID:           updated.ID,
@@ -773,6 +940,7 @@ func (c *Coordinator) ProbeNodes(ctx context.Context, nodeIDs []string, verifyEx
 			LatencyMS:        updated.LatencyMS,
 			Health:           string(updated.Health),
 			DriftUnconfirmed: updated.DriftUnconfirmed,
+			CountryCode:      country,
 			Error:            r.errMsg,
 		})
 	}
@@ -817,7 +985,36 @@ func (c *Coordinator) SetNodeEnabled(ctx context.Context, nodeID string, enabled
 	return updated, nil
 }
 
-// BindAccount binds an upstream account to an exit node (and optional uTLS profile) strictly enforcing 1-exit-IP uniqueness.
+// UpdateNode applies a node patch: capacity first (it can be refused), then hiding, then the
+// enabled switch. Settings are persisted on their own columns so concurrent probes never undo them.
+func (c *Coordinator) UpdateNode(ctx context.Context, nodeID string, patch NodePatch) (Node, error) {
+	if _, ok := c.mgr.GetNode(nodeID); !ok {
+		return Node{}, ErrNodeNotFound
+	}
+	if patch.MaxAccounts != nil {
+		if _, err := c.mgr.SetNodeCapacity(nodeID, *patch.MaxAccounts); err != nil {
+			return Node{}, err
+		}
+	}
+	if patch.Hidden != nil {
+		if _, err := c.mgr.SetNodeHidden(nodeID, *patch.Hidden); err != nil {
+			return Node{}, err
+		}
+	}
+	if patch.MaxAccounts != nil || patch.Hidden != nil {
+		updated, _ := c.mgr.GetNode(nodeID)
+		if err := c.store.UpdateNodeSettings(ctx, updated); err != nil {
+			return Node{}, err
+		}
+	}
+	if patch.Enabled != nil {
+		return c.SetNodeEnabled(ctx, nodeID, *patch.Enabled)
+	}
+	updated, _ := c.mgr.GetNode(nodeID)
+	return updated, nil
+}
+
+// BindAccount binds an upstream account to an exit node (and optional uTLS profile), enforcing the exit's capacity, hiding and VM reservations.
 func (c *Coordinator) BindAccount(ctx context.Context, accountID, nodeID, utlsProfileID string, isShadowFollower bool) (AccountBindingRecord, error) {
 	if err := c.mgr.BindAccountWithProfile(accountID, nodeID, isShadowFollower, utlsProfileID); err != nil {
 		return AccountBindingRecord{}, err

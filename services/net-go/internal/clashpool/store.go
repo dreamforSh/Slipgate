@@ -47,8 +47,16 @@ type NetStore interface {
 	UpsertSubscription(ctx context.Context, sub Subscription) error
 	DeleteSubscription(ctx context.Context, subID string) error
 	ListNodes(ctx context.Context) ([]Node, error)
+	// UpsertNodes inserts new nodes and refreshes feed/runtime columns of existing ones; the admin
+	// settings, exit country and platform checks of existing nodes are left to their own writers.
 	UpsertNodes(ctx context.Context, nodes []Node) error
 	UpdateNodeRuntime(ctx context.Context, n Node) error
+	// UpdateNodeSettings persists the admin settings (hidden, max accounts) of n.
+	UpdateNodeSettings(ctx context.Context, n Node) error
+	// UpdateNodeExitCountry persists n's exit country lookup.
+	UpdateNodeExitCountry(ctx context.Context, n Node) error
+	// UpdateNodePlatformChecks persists n's platform availability results.
+	UpdateNodePlatformChecks(ctx context.Context, n Node) error
 	ListTLSProfiles(ctx context.Context) ([]TLSProfile, error)
 	UpsertTLSProfile(ctx context.Context, p TLSProfile) error
 	DeleteTLSProfile(ctx context.Context, profileID string) error
@@ -200,8 +208,57 @@ func (m *MemoryNetStore) UpsertNodes(_ context.Context, nodes []Node) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, n := range nodes {
-		m.nodes[n.ID] = cloneNode(n)
+		c := cloneNode(n)
+		if existing, ok := m.nodes[n.ID]; ok {
+			// Same contract as PostgresNetStore: settings and exit intelligence keep their stored values.
+			c.MaxAccounts = existing.MaxAccounts
+			c.Hidden = existing.Hidden
+			c.ExitCountry = existing.ExitCountry
+			c.ExitCountryIP = existing.ExitCountryIP
+			c.ExitCountryAt = cloneTime(existing.ExitCountryAt)
+			c.PlatformChecks = slices.Clone(existing.PlatformChecks)
+		}
+		m.nodes[n.ID] = c
 	}
+	return nil
+}
+
+func (m *MemoryNetStore) UpdateNodeSettings(_ context.Context, n Node) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.nodes[n.ID]
+	if !ok {
+		return ErrNodeNotFound
+	}
+	existing.MaxAccounts = n.MaxAccounts
+	existing.Hidden = n.Hidden
+	m.nodes[n.ID] = existing
+	return nil
+}
+
+func (m *MemoryNetStore) UpdateNodeExitCountry(_ context.Context, n Node) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.nodes[n.ID]
+	if !ok {
+		return ErrNodeNotFound
+	}
+	existing.ExitCountry = n.ExitCountry
+	existing.ExitCountryIP = n.ExitCountryIP
+	existing.ExitCountryAt = cloneTime(n.ExitCountryAt)
+	m.nodes[n.ID] = existing
+	return nil
+}
+
+func (m *MemoryNetStore) UpdateNodePlatformChecks(_ context.Context, n Node) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.nodes[n.ID]
+	if !ok {
+		return ErrNodeNotFound
+	}
+	existing.PlatformChecks = slices.Clone(n.PlatformChecks)
+	m.nodes[n.ID] = existing
 	return nil
 }
 
@@ -377,6 +434,26 @@ ALTER TABLE net.clash_nodes
     ADD COLUMN IF NOT EXISTS proxy_type TEXT NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS server TEXT NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS server_port INTEGER NOT NULL DEFAULT 0;
+
+-- migrations/net/0007_clash_node_capacity_geo_platforms.sql
+ALTER TABLE net.clash_nodes
+    ADD COLUMN IF NOT EXISTS max_accounts INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS hidden BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS exit_country TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS exit_country_ip TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS exit_country_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS platform_checks JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'clash_nodes_max_accounts_check' AND conrelid = 'net.clash_nodes'::regclass
+    ) THEN
+        ALTER TABLE net.clash_nodes
+            ADD CONSTRAINT clash_nodes_max_accounts_check CHECK (max_accounts >= -1);
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS net.tls_profiles (
     id                   TEXT PRIMARY KEY,
@@ -572,7 +649,8 @@ func (p *PostgresNetStore) ListNodes(ctx context.Context) ([]Node, error) {
 		       socks_username, socks_password_enc, raw_config_enc,
 		       proxy_type, server, server_port,
 		       COALESCE(host(exit_ip), ''), COALESCE(latency_ms, 0), health_status,
-		       consecutive_fails, consecutive_passes, drift_unconfirmed, enabled, last_probed_at
+		       consecutive_fails, consecutive_passes, drift_unconfirmed, enabled, last_probed_at,
+		       max_accounts, hidden, exit_country, exit_country_ip, exit_country_at, platform_checks
 		FROM net.clash_nodes
 		ORDER BY id ASC
 	`)
@@ -584,12 +662,14 @@ func (p *PostgresNetStore) ListNodes(ctx context.Context) ([]Node, error) {
 	var out []Node
 	for rows.Next() {
 		var (
-			n            Node
-			passEnc      []byte
-			rawCfgEnc    []byte
-			latency      int
-			healthStr    string
-			lastProbedAt sql.NullTime
+			n             Node
+			passEnc       []byte
+			rawCfgEnc     []byte
+			latency       int
+			healthStr     string
+			lastProbedAt  sql.NullTime
+			countryAt     sql.NullTime
+			platformsJSON []byte
 		)
 		if err := rows.Scan(
 			&n.ID, &n.SubscriptionID, &n.Name, &n.ProxySlotID, &n.ListenerPort,
@@ -597,6 +677,7 @@ func (p *PostgresNetStore) ListNodes(ctx context.Context) ([]Node, error) {
 			&n.ProxyType, &n.Server, &n.ServerPort,
 			&n.ExitIP, &latency, &healthStr,
 			&n.ConsecutiveFails, &n.ConsecutivePass, &n.DriftUnconfirmed, &n.Enabled, &lastProbedAt,
+			&n.MaxAccounts, &n.Hidden, &n.ExitCountry, &n.ExitCountryIP, &countryAt, &platformsJSON,
 		); err != nil {
 			return nil, err
 		}
@@ -606,6 +687,11 @@ func (p *PostgresNetStore) ListNodes(ctx context.Context) ([]Node, error) {
 			t := lastProbedAt.Time.UTC()
 			n.LastProbedAt = &t
 		}
+		if countryAt.Valid {
+			t := countryAt.Time.UTC()
+			n.ExitCountryAt = &t
+		}
+		decodeJSONSlice(platformsJSON, &n.PlatformChecks)
 		if passPlain, decErr := p.vault.decrypt(passEnc); decErr == nil {
 			n.SocksPassword = string(passPlain)
 		}
@@ -627,14 +713,19 @@ func (p *PostgresNetStore) UpsertNodes(ctx context.Context, nodes []Node) error 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Settings, exit country and platform checks are written on insert only: existing rows keep
+	// what UpdateNodeSettings / UpdateNodeExitCountry / UpdateNodePlatformChecks stored.
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO net.clash_nodes (
 			id, subscription_id, node_name, proxy_slot_id, listener_port,
 			socks_username, socks_password_enc, raw_config_enc,
 			proxy_type, server, server_port,
 			exit_ip, latency_ms, health_status, consecutive_fails, consecutive_passes,
-			drift_unconfirmed, enabled, last_probed_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, NOW())
+			drift_unconfirmed, enabled, last_probed_at,
+			max_accounts, hidden, exit_country, exit_country_ip, exit_country_at, platform_checks,
+			updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
+			$20, $21, $22, $23, $24, $25::jsonb, NOW())
 		ON CONFLICT (id) DO UPDATE SET
 			node_name = EXCLUDED.node_name,
 			proxy_slot_id = EXCLUDED.proxy_slot_id,
@@ -674,6 +765,10 @@ func (p *PostgresNetStore) UpsertNodes(ctx context.Context, nodes []Node) error 
 		if n.LastProbedAt != nil {
 			probed = *n.LastProbedAt
 		}
+		platformsJSON, encErr := marshalJSONArray(n.PlatformChecks)
+		if encErr != nil {
+			return encErr
+		}
 		if _, err := stmt.ExecContext(
 			ctx,
 			n.ID, n.SubscriptionID, n.Name, n.ProxySlotID, n.ListenerPort,
@@ -681,11 +776,46 @@ func (p *PostgresNetStore) UpsertNodes(ctx context.Context, nodes []Node) error 
 			n.ProxyType, n.Server, n.ServerPort,
 			nullInet(n.ExitIP), int(n.LatencyMS), string(n.Health), n.ConsecutiveFails, n.ConsecutivePass,
 			n.DriftUnconfirmed, n.Enabled, probed,
+			n.MaxAccounts, n.Hidden, n.ExitCountry, n.ExitCountryIP, nullTime(n.ExitCountryAt), platformsJSON,
 		); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+func (p *PostgresNetStore) UpdateNodeSettings(ctx context.Context, n Node) error {
+	_, err := p.db.ExecContext(ctx, `
+		UPDATE net.clash_nodes SET max_accounts = $2, hidden = $3, updated_at = NOW() WHERE id = $1
+	`, n.ID, n.MaxAccounts, n.Hidden)
+	return err
+}
+
+func (p *PostgresNetStore) UpdateNodeExitCountry(ctx context.Context, n Node) error {
+	_, err := p.db.ExecContext(ctx, `
+		UPDATE net.clash_nodes
+		SET exit_country = $2, exit_country_ip = $3, exit_country_at = $4, updated_at = NOW()
+		WHERE id = $1
+	`, n.ID, n.ExitCountry, n.ExitCountryIP, nullTime(n.ExitCountryAt))
+	return err
+}
+
+func (p *PostgresNetStore) UpdateNodePlatformChecks(ctx context.Context, n Node) error {
+	platformsJSON, err := marshalJSONArray(n.PlatformChecks)
+	if err != nil {
+		return err
+	}
+	_, err = p.db.ExecContext(ctx, `
+		UPDATE net.clash_nodes SET platform_checks = $2::jsonb, updated_at = NOW() WHERE id = $1
+	`, n.ID, platformsJSON)
+	return err
+}
+
+func nullTime(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return t.UTC()
 }
 
 func (p *PostgresNetStore) UpdateNodeRuntime(ctx context.Context, n Node) error {

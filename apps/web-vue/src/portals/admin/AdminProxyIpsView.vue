@@ -33,7 +33,8 @@ import { useNow } from "../../composables/useNow";
 import { usePersistentState } from "../../composables/usePersistentState";
 import { formatDateShort, healthLabel, healthTone, type Tone } from "../../lib/format";
 import { useAuthStore } from "../../stores/auth";
-import { NODE_BIND_FILTERS, nodeBindState, type NodeBindFilter } from "../../components/admin/clash/nodeFilters";
+import { NODE_BIND_FILTERS, nodeBindState, nodeCapLabel, type NodeBindFilter } from "../../components/admin/clash/nodeFilters";
+import CountryFlag from "../../components/ui/CountryFlag.vue";
 import UiSelect from "../../components/ui/UiSelect.vue";
 
 /**
@@ -563,7 +564,10 @@ const uncheckedIds = computed(() => rows.value.filter((r) => r.node).map((r) => 
           <tbody>
             <tr v-for="row in filtered" :key="row.id" :class="row.node?.enabled === false ? 'opacity-60' : ''">
               <td class="max-w-[12rem]">
-                <p class="truncate font-medium text-fg" :title="row.name">{{ row.name }}</p>
+                <p class="flex min-w-0 items-center gap-1.5">
+                  <CountryFlag v-if="row.node" :code="row.node.countryCode" :source="row.node.countrySource" :size="12" />
+                  <span class="truncate font-medium text-fg" :title="row.name">{{ row.name }}</span>
+                </p>
                 <p v-if="!row.node" class="mt-0.5 truncate text-2xs text-danger" :title="row.sub.lastSyncStatus">
                   {{ t("clash.ips.syncFailed") }}
                 </p>
@@ -595,7 +599,7 @@ const uncheckedIds = computed(() => rows.value.filter((r) => r.node).map((r) => 
                   :class="row.accountNames.length ? 'text-fg' : 'text-fg-subtle'"
                   :title="row.accountNames.join('\n') || undefined"
                 >
-                  {{ row.node ? `${row.node.boundAccounts}/${row.node.maxAccounts}` : "-" }}
+                  {{ row.node ? `${row.node.boundAccounts}/${nodeCapLabel(row.node)}` : "-" }}
                 </span>
               </td>
               <td class="whitespace-nowrap">

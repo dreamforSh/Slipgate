@@ -5,24 +5,32 @@ import type {
   AccountExitBinding,
   ClashExitNode,
   ClashOutboundTestResponse,
+  ClashPlatformCheckOutcome,
   ClashRuntimeStatus,
   ClashSubscription,
   ClientHelloPreset,
   TlsProfile,
+  UpdateClashNodeRequest,
   UpstreamAccount,
 } from "@slipgate/contracts";
 import { isStaticIpSubscription } from "@slipgate/contracts";
 import ClashNodeCard from "../../components/admin/clash/ClashNodeCard.vue";
+import NodeCapacityModal from "../../components/admin/clash/NodeCapacityModal.vue";
 import NodeFilterBar from "../../components/admin/clash/NodeFilterBar.vue";
+import PlatformBadges from "../../components/admin/clash/PlatformBadges.vue";
 import {
   EMPTY_NODE_FILTER,
   NODE_SORT_KEYS,
   compareNodes,
   matchesNode,
+  nodeBindState,
+  nodeCapLabel,
+  nodeCountries,
   nodeTypes,
   type NodeFilter,
   type NodeSortKey,
 } from "../../components/admin/clash/nodeFilters";
+import CountryFlag from "../../components/ui/CountryFlag.vue";
 import ClashSubscriptionCard from "../../components/admin/clash/ClashSubscriptionCard.vue";
 import ConfirmButton from "../../components/ui/ConfirmButton.vue";
 import EmptyState from "../../components/ui/EmptyState.vue";
@@ -56,6 +64,8 @@ interface ClashOverviewPayload {
     maxAccountsPerExitIp: number;
     failClosed: boolean;
     dropGuardThreshold: number;
+    platforms?: string[];
+    platformCheckIntervalSec?: number;
   };
 }
 
@@ -81,6 +91,7 @@ const viewOptions = computed(() => [
 const now = useNow();
 
 const runtime = ref<ClashRuntimeStatus | null>(null);
+const policy = ref<ClashOverviewPayload["policy"] | null>(null);
 const subscriptions = ref<ClashSubscription[]>([]);
 const nodes = ref<ClashExitNode[]>([]);
 const bindings = ref<AccountExitBinding[]>([]);
@@ -146,6 +157,16 @@ const nodeSort = usePersistentState<NodeSortKey>("slipgate.clash.nodeSort", "rec
 const nodeSortDir = usePersistentState<"asc" | "desc">("slipgate.clash.nodeSortDir", "asc", (v): v is "asc" | "desc" => v === "asc" || v === "desc");
 const nodeTypeOptions = computed(() => nodeTypes(clashNodes.value));
 const nodeSubscriptionOptions = computed(() => clashSubscriptions.value.map((s) => ({ id: s.id, name: s.name })));
+const hiddenCount = computed(() => clashNodes.value.filter((n) => n.hidden).length);
+/** Countries among the nodes the visibility setting shows (counts match what the list can show). */
+const nodeCountryOptions = computed(() =>
+  nodeCountries(
+    clashNodes.value.filter((n) =>
+      nodeFilter.value.visibility === "all" ? true : nodeFilter.value.visibility === "hidden" ? n.hidden : !n.hidden,
+    ),
+  ),
+);
+const platformCheckInterval = computed(() => policy.value?.platformCheckIntervalSec ?? 0);
 const filteredNodes = computed(() =>
   clashNodes.value
     .filter((n) =>
@@ -174,6 +195,12 @@ function toggleShownNodes() {
   else for (const n of filteredNodes.value) next.add(n.nodeId);
   selectedNodeIds.value = next;
 }
+const selectedNodes = computed(() => clashNodes.value.filter((n) => selectedNodeIds.value.has(n.nodeId)));
+/** Binding form: hidden exits are left out unless already chosen. */
+const bindableClashNodes = computed(() => clashNodes.value.filter((n) => !n.hidden || n.nodeId === bindNodeId.value));
+const bindableStaticNodes = computed(() => staticNodes.value.filter((n) => !n.hidden || n.nodeId === bindNodeId.value));
+const bindNode = computed(() => nodes.value.find((n) => n.nodeId === bindNodeId.value) ?? null);
+
 /** Drop selections of nodes that disappeared (resync, removed subscription). */
 watch(nodes, (list) => {
   const ids = new Set(list.map((n) => n.nodeId));
@@ -181,31 +208,138 @@ watch(nodes, (list) => {
   if (kept.length !== selectedNodeIds.value.size) selectedNodeIds.value = new Set(kept);
 });
 
-/** Enable or disable many nodes, one PATCH each. */
-async function setNodesEnabled(ids: string[], enabled: boolean) {
-  if (!ids.length) return;
+/** PATCH many nodes with the same change, one request each; returns how many failed and the first reason. */
+async function patchNodes(ids: string[], change: UpdateClashNodeRequest): Promise<{ failed: number; firstError: string | null }> {
+  let failed = 0;
+  let firstError: string | null = null;
+  for (const id of ids) {
+    const res = await auth.apiFetch(`/api/v1/admin/clash/nodes/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(change),
+    });
+    if (!res.ok) {
+      failed++;
+      firstError ??= await readError(res, t("clash.toast.updateNodeFailed"));
+    }
+  }
+  return { failed, firstError };
+}
+
+/**
+ * Apply one change to many nodes, reload (some may have succeeded), then report the outcome and
+ * clear the selection on success. Returns whether every node took the change.
+ */
+async function updateNodes(ids: string[], change: UpdateClashNodeRequest, doneNotice: string): Promise<boolean> {
+  if (!ids.length) return true;
   busyAction.value = true;
   errorMessage.value = null;
   actionNotice.value = null;
   try {
-    let failed = 0;
-    for (const id of ids) {
-      const res = await auth.apiFetch(`/api/v1/admin/clash/nodes/${encodeURIComponent(id)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled }),
-      });
-      if (!res.ok) failed++;
-    }
-    if (failed) errorMessage.value = t("clash.bulk.someFailed", { n: failed });
-    else {
-      actionNotice.value = enabled ? t("clash.bulk.enabled", { n: ids.length }) : t("clash.bulk.disabled", { n: ids.length });
-      selectedNodeIds.value = new Set();
-    }
+    const { failed, firstError } = await patchNodes(ids, change);
+    // Reload first: loadOverview clears errorMessage, so the outcome is reported afterwards.
     await loadOverview();
+    if (failed) {
+      errorMessage.value = ids.length === 1 && firstError ? firstError : t("clash.bulk.someFailedWhy", { n: failed, reason: firstError ?? "" });
+      return false;
+    }
+    actionNotice.value = doneNotice;
+    selectedNodeIds.value = new Set();
+    return true;
   } finally {
     busyAction.value = false;
   }
+}
+
+/** Enable or disable many nodes, one PATCH each. */
+function setNodesEnabled(ids: string[], enabled: boolean) {
+  return updateNodes(ids, { enabled }, enabled ? t("clash.bulk.enabled", { n: ids.length }) : t("clash.bulk.disabled", { n: ids.length }));
+}
+
+/** Hide or show nodes: hidden ones leave lists, pickers and auto-assignment but keep their accounts. */
+function setNodesHidden(ids: string[], hidden: boolean) {
+  return updateNodes(ids, { hidden }, hidden ? t("clash.hidden.hiddenDone", { n: ids.length }) : t("clash.hidden.shownDone", { n: ids.length }));
+}
+
+/* ---------------- Capacity ---------------- */
+
+const capacityOpen = ref(false);
+const capacityTargets = ref<ClashExitNode[]>([]);
+function openCapacity(targets: ClashExitNode[]) {
+  if (!targets.length) return;
+  capacityTargets.value = targets;
+  capacityOpen.value = true;
+}
+async function saveCapacity(maxAccounts: number | null) {
+  const ids = capacityTargets.value.map((n) => n.nodeId);
+  if (await updateNodes(ids, { maxAccounts }, t("clash.capacity.saved", { n: ids.length }))) capacityOpen.value = false;
+}
+
+/* ---------------- AI platform checks ---------------- */
+
+/** Nodes per request: each node checks its platforms in parallel inside slipgate-net. */
+const PLATFORM_CHECK_CHUNK = 8;
+const platformChecking = ref<Set<string>>(new Set());
+const platformProgress = ref<{ done: number; total: number } | null>(null);
+
+/** Check AI platform availability through each node (in chunks, with progress), then reload. */
+async function checkPlatforms(ids: string[]) {
+  const targets = ids.filter((id) => !platformChecking.value.has(id));
+  if (!targets.length) return;
+  errorMessage.value = null;
+  actionNotice.value = null;
+  platformChecking.value = new Set([...platformChecking.value, ...targets]);
+  platformProgress.value = { done: 0, total: targets.length };
+  let skipped = 0;
+  let failedRequests = 0;
+  let lastError: string | null = null;
+  try {
+    for (let i = 0; i < targets.length; i += PLATFORM_CHECK_CHUNK) {
+      const chunk = targets.slice(i, i + PLATFORM_CHECK_CHUNK);
+      const res = await auth.apiFetch("/api/v1/admin/clash/nodes/platform-check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nodeIds: chunk }),
+      });
+      if (res.ok) {
+        const body = (await res.json()) as { results?: ClashPlatformCheckOutcome[] };
+        for (const r of body.results ?? []) {
+          if (r.skipped) skipped++;
+          else applyPlatformChecks(r);
+        }
+      } else {
+        failedRequests++;
+        lastError = await readError(res, t("clash.platforms.checkFailed"));
+      }
+      const next = new Set(platformChecking.value);
+      for (const id of chunk) next.delete(id);
+      platformChecking.value = next;
+      platformProgress.value = { done: Math.min(targets.length, i + chunk.length), total: targets.length };
+    }
+    // Reload first: loadOverview clears errorMessage, so the outcome is reported afterwards.
+    await loadOverview();
+    if (failedRequests) errorMessage.value = lastError;
+    else {
+      actionNotice.value = skipped
+        ? t("clash.platforms.checkedSkipped", { n: targets.length - skipped, skipped })
+        : t("clash.platforms.checked", { n: targets.length });
+    }
+  } finally {
+    const rest = new Set(platformChecking.value);
+    for (const id of targets) rest.delete(id);
+    platformChecking.value = rest;
+    platformProgress.value = null;
+  }
+}
+
+/** Show fresh results right away (the overview reload follows). */
+function applyPlatformChecks(outcome: ClashPlatformCheckOutcome) {
+  nodes.value = nodes.value.map((n) => {
+    if (n.nodeId !== outcome.nodeId) return n;
+    const fresh = new Map(outcome.checks.map((c) => [c.platform, c]));
+    const kept = (n.platformChecks ?? []).filter((c) => !fresh.has(c.platform));
+    return { ...n, platformChecks: [...kept, ...outcome.checks] };
+  });
 }
 
 /* ---------------- Binding search ---------------- */
@@ -297,12 +431,13 @@ async function loadOverview() {
     if (ovRes.ok) {
       const ov = (await ovRes.json()) as ClashOverviewPayload;
       runtime.value = ov.runtime;
+      policy.value = ov.policy ?? null;
       subscriptions.value = ov.subscriptions ?? [];
       nodes.value = ov.nodes ?? [];
       bindings.value = ov.bindings ?? [];
       profiles.value = ov.profiles ?? [];
       if (!bindNodeId.value && nodes.value.length > 0) {
-        const firstHealthy = nodes.value.find((n) => n.healthStatus === "healthy") ?? nodes.value[0];
+        const firstHealthy = nodes.value.find((n) => n.healthStatus === "healthy" && !n.hidden) ?? nodes.value.find((n) => !n.hidden) ?? nodes.value[0];
         if (firstHealthy) {
           bindNodeId.value = firstHealthy.nodeId;
         }
@@ -446,6 +581,10 @@ async function confirmDrift(nodeId: string) {
   } finally {
     busyAction.value = false;
   }
+}
+
+function toggleNodeHidden(node: ClashExitNode) {
+  return setNodesHidden([node.nodeId], !node.hidden);
 }
 
 async function toggleNodeEnabled(node: ClashExitNode) {
@@ -706,8 +845,32 @@ onMounted(() => {
       <div v-if="activeTab === 'nodes'">
         <div v-if="clashNodes.length" class="space-y-3 border-b border-line px-5 py-3">
           <div class="flex flex-wrap items-center justify-between gap-3">
-            <span class="text-xs text-fg-muted">{{ t("clash.nodes.summary", { total: clashNodes.length, healthy: healthyCount }) }}</span>
+            <span class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-muted">
+              {{ t("clash.nodes.summary", { total: clashNodes.length, healthy: healthyCount }) }}
+              <span class="inline-flex items-center gap-1 text-2xs text-fg-subtle" :title="t('clash.platforms.scheduleHint')">
+                <UiIcon name="clock" :size="11" />
+                {{
+                  platformCheckInterval > 0
+                    ? t("clash.platforms.scheduleEvery", { hours: Math.round((platformCheckInterval / 3600) * 10) / 10 })
+                    : t("clash.platforms.scheduleOff")
+                }}
+              </span>
+            </span>
             <div class="flex flex-wrap items-center gap-2">
+              <span v-if="platformProgress" class="inline-flex items-center gap-1.5 text-2xs text-fg-muted" role="status">
+                <UiIcon name="loader" :size="12" spin />
+                {{ t("clash.platforms.progress", { done: platformProgress.done, total: platformProgress.total }) }}
+              </span>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="busyAction || !!platformProgress || filteredNodes.length === 0"
+                :title="t('clash.platforms.checkShownHint')"
+                @click="checkPlatforms(filteredNodes.filter((n) => n.enabled !== false).map((n) => n.nodeId))"
+              >
+                <UiIcon name="sparkles" :size="13" />
+                {{ t("clash.platforms.checkShown", { n: filteredNodes.filter((n) => n.enabled !== false).length }) }}
+              </button>
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"
@@ -726,6 +889,8 @@ onMounted(() => {
             v-model:dir="nodeSortDir"
             :types="nodeTypeOptions"
             :subscriptions="nodeSubscriptionOptions"
+            :countries="nodeCountryOptions"
+            :hidden-count="hiddenCount"
             :shown="filteredNodes.length"
             :total="clashNodes.length"
           />
@@ -739,6 +904,27 @@ onMounted(() => {
               <button type="button" class="btn btn-secondary btn-xs" :disabled="busyAction" @click="probeNodes([...selectedNodeIds])">
                 <UiIcon name="radar" :size="12" />
                 {{ t("clash.bulk.check") }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-xs"
+                :disabled="busyAction || !!platformProgress"
+                @click="checkPlatforms(selectedNodes.filter((n) => n.enabled !== false).map((n) => n.nodeId))"
+              >
+                <UiIcon name="sparkles" :size="12" />
+                {{ t("clash.bulk.checkPlatforms") }}
+              </button>
+              <button type="button" class="btn btn-secondary btn-xs" :disabled="busyAction" @click="openCapacity(selectedNodes)">
+                <UiIcon name="users" :size="12" />
+                {{ t("clash.bulk.capacity") }}
+              </button>
+              <button type="button" class="btn btn-secondary btn-xs" :disabled="busyAction" @click="setNodesHidden([...selectedNodeIds], true)">
+                <UiIcon name="eye-off" :size="12" />
+                {{ t("clash.bulk.hide") }}
+              </button>
+              <button type="button" class="btn btn-secondary btn-xs" :disabled="busyAction" @click="setNodesHidden([...selectedNodeIds], false)">
+                <UiIcon name="eye" :size="12" />
+                {{ t("clash.bulk.unhide") }}
               </button>
               <button type="button" class="btn btn-secondary btn-xs" :disabled="busyAction" @click="setNodesEnabled([...selectedNodeIds], true)">
                 <UiIcon name="check" :size="12" />
@@ -770,10 +956,14 @@ onMounted(() => {
             :subscription-name="subscriptionNameById.get(n.subscriptionId) ?? n.subscriptionId"
             :account-names="accountNamesByNode.get(n.nodeId) ?? []"
             :busy="busyAction"
+            :checking="platformChecking.has(n.nodeId)"
             :now="now"
             @toggle="toggleNodeEnabled(n)"
             @probe="probeNodes([n.nodeId])"
             @accept-exit="confirmDrift(n.nodeId)"
+            @toggle-hidden="toggleNodeHidden(n)"
+            @edit-capacity="openCapacity([n])"
+            @check-platforms="checkPlatforms([n.nodeId])"
           />
         </div>
         <div v-else class="table-wrap">
@@ -794,13 +984,14 @@ onMounted(() => {
                 <th>{{ t("clash.nodes.columns.listener") }}</th>
                 <th>{{ t("clash.nodes.columns.exitIp") }}</th>
                 <th>{{ t("clash.nodes.columns.latency") }}</th>
+                <th>{{ t("clash.nodes.columns.platforms") }}</th>
                 <th>{{ t("clash.nodes.columns.bound") }}</th>
                 <th>{{ t("clash.nodes.columns.enabled") }}</th>
                 <th class="text-right">{{ t("common.actions") }}</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="n in filteredNodes" :key="n.nodeId" :class="(n.enabled ?? true) ? '' : 'opacity-60'">
+              <tr v-for="n in filteredNodes" :key="n.nodeId" :class="[(n.enabled ?? true) ? '' : 'opacity-60', n.hidden ? 'bg-surface-2/40' : '']">
                 <td class="w-8">
                   <input
                     type="checkbox"
@@ -810,8 +1001,17 @@ onMounted(() => {
                     @change="toggleNode(n.nodeId)"
                   />
                 </td>
-                <td class="max-w-[14rem]">
-                  <p class="truncate font-medium text-fg">{{ n.name }}</p>
+                <td class="max-w-[16rem]">
+                  <p class="flex min-w-0 items-center gap-1.5">
+                    <CountryFlag :code="n.countryCode" :source="n.countrySource" :size="12" />
+                    <span class="truncate font-medium text-fg" :title="n.name">{{ n.name }}</span>
+                    <span v-if="n.hidden" class="inline-flex shrink-0 text-fg-subtle" :title="t('clash.hidden.badge')">
+                      <UiIcon name="eye-off" :size="12" />
+                    </span>
+                    <span v-if="n.reservedBy" class="inline-flex shrink-0 text-violet" :title="t('clash.capacity.reservedBy', { id: n.reservedBy })">
+                      <UiIcon name="lock" :size="12" />
+                    </span>
+                  </p>
                   <p v-if="n.lastError" class="mt-0.5 truncate text-2xs text-danger" :title="n.lastError">{{ n.lastError }}</p>
                 </td>
                 <td class="whitespace-nowrap font-mono text-xs text-fg-muted">
@@ -828,7 +1028,22 @@ onMounted(() => {
                     <UiBadge :tone="healthTone(n.healthStatus)" dot>{{ healthLabel(n.healthStatus) }}</UiBadge>
                   </div>
                 </td>
-                <td class="font-mono text-xs tabular-nums">{{ n.boundAccounts }}/{{ n.maxAccounts }}</td>
+                <td class="whitespace-nowrap">
+                  <PlatformBadges :node="n" compact :now="now" class="flex-nowrap" />
+                </td>
+                <td class="whitespace-nowrap">
+                  <button
+                    type="button"
+                    class="group inline-flex items-center gap-1 rounded px-1 font-mono text-xs tabular-nums hover:bg-accent/[0.06] disabled:cursor-not-allowed"
+                    :class="nodeBindState(n) === 'full' ? 'text-warning' : 'text-fg'"
+                    :disabled="busyAction"
+                    :title="t(`clash.capacity.summary.${n.capacityMode ?? 'default'}`, { n: n.maxAccounts }) + '\n' + t('clash.capacity.clickToEdit')"
+                    @click="openCapacity([n])"
+                  >
+                    {{ n.boundAccounts }}/{{ nodeCapLabel(n) }}
+                    <UiIcon name="pencil" :size="10" class="text-fg-subtle opacity-0 transition-opacity group-hover:opacity-100" />
+                  </button>
+                </td>
                 <td>
                   <UiSwitch
                     :model-value="n.enabled ?? true"
@@ -848,6 +1063,26 @@ onMounted(() => {
                       @click="confirmDrift(n.nodeId)"
                     >
                       {{ t("clash.actions.acceptExit") }}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-icon btn-xs"
+                      :disabled="busyAction || platformChecking.has(n.nodeId) || n.enabled === false"
+                      :title="t('clash.platforms.check')"
+                      :aria-label="t('clash.platforms.check')"
+                      @click="checkPlatforms([n.nodeId])"
+                    >
+                      <UiIcon :name="platformChecking.has(n.nodeId) ? 'loader' : 'sparkles'" :size="13" :spin="platformChecking.has(n.nodeId)" />
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-icon btn-xs"
+                      :disabled="busyAction"
+                      :title="n.hidden ? t('clash.hidden.show') : t('clash.hidden.hide')"
+                      :aria-label="n.hidden ? t('clash.hidden.show') : t('clash.hidden.hide')"
+                      @click="toggleNodeHidden(n)"
+                    >
+                      <UiIcon :name="n.hidden ? 'eye' : 'eye-off'" :size="13" />
                     </button>
                     <button type="button" class="btn btn-ghost btn-xs" :disabled="busyAction" @click="probeNodes([n.nodeId])">
                       <UiIcon name="radar" :size="13" />
@@ -952,20 +1187,25 @@ onMounted(() => {
           </FormField>
           <FormField :label="t('clash.bindings.node')" required>
             <UiSelect v-model="bindNodeId" required class="select">
-              <template v-for="group in [{ key: 'clash', label: t('clash.bindings.groupClash'), list: clashNodes }, { key: 'ip', label: t('clash.bindings.groupStatic'), list: staticNodes }]" :key="group.key">
+              <template v-for="group in [{ key: 'clash', label: t('clash.bindings.groupClash'), list: bindableClashNodes }, { key: 'ip', label: t('clash.bindings.groupStatic'), list: bindableStaticNodes }]" :key="group.key">
                 <optgroup v-if="group.list.length" :label="group.label">
                   <option v-for="n in group.list" :key="n.nodeId" :value="n.nodeId">
-                    {{
+                    {{ n.countryCode ? `[${n.countryCode}] ` : ""
+                    }}{{
                       t("clash.bindings.nodeOption", {
                         name: n.name,
                         ip: n.exitIp || t("clash.nodes.unprobed"),
                         health: healthLabel(n.healthStatus),
                       })
-                    }}
+                    }}{{ ` · ${n.boundAccounts}/${nodeCapLabel(n)}` }}
                   </option>
                 </optgroup>
               </template>
             </UiSelect>
+            <p v-if="bindNode" class="mt-1.5 flex items-center gap-1.5 text-2xs text-fg-subtle">
+              <CountryFlag :code="bindNode.countryCode" :source="bindNode.countrySource" :size="11" />
+              <PlatformBadges :node="bindNode" compact :now="now" />
+            </p>
           </FormField>
           <FormField :label="t('clash.bindings.profile')">
             <UiSelect v-model="bindProfileId" class="select">
@@ -1122,6 +1362,15 @@ onMounted(() => {
         </div>
       </div>
     </div>
+
+    <!-- Node account capacity -->
+    <NodeCapacityModal
+      v-model:open="capacityOpen"
+      :nodes="capacityTargets"
+      :default-cap="policy?.maxAccountsPerExitIp ?? 1"
+      :busy="busyAction"
+      @save="saveCapacity"
+    />
 
     <!-- Add subscription drawer -->
     <UiDrawer v-model:open="subDrawerOpen" :title="t('clash.subscriptionForm.title')">

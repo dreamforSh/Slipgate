@@ -92,9 +92,82 @@ export const ClashProbeResultSchema = z.object({
   latencyMs: z.number().int().nonnegative(),
   healthStatus: z.string(),
   driftUnconfirmed: z.boolean(),
+  /** ISO 3166-1 alpha-2 exit country after the probe ("" / absent = unknown). */
+  countryCode: z.string().optional(),
   error: z.string().optional(),
 });
 export type ClashProbeResult = z.infer<typeof ClashProbeResultSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Exit intelligence: country, AI platform availability, capacity, hiding      */
+/* -------------------------------------------------------------------------- */
+
+/** AI platforms slipgate-net checks through each exit (clashpool.Platform*). */
+export const ExitPlatformSchema = z.enum(["openai", "anthropic", "gemini", "xai"]);
+export type ExitPlatform = z.infer<typeof ExitPlatformSchema>;
+export const EXIT_PLATFORMS: readonly ExitPlatform[] = ExitPlatformSchema.options;
+
+/**
+ * `available`: the platform answered past its region gate through this exit; `restricted`: an
+ * explicit region refusal, or the exit country is on the platform's official unsupported list;
+ * `unknown`: challenges, rate limits, errors or timeouts (never guessed from a list).
+ */
+export const ExitPlatformStatusSchema = z.enum(["available", "restricted", "unknown"]);
+export type ExitPlatformStatus = z.infer<typeof ExitPlatformStatusSchema>;
+
+export const ExitPlatformCheckSchema = z.object({
+  /** An ExitPlatform; kept open so a newer slipgate-net can add platforms. */
+  platform: z.string().min(1),
+  status: ExitPlatformStatusSchema,
+  /** Reason code, e.g. api_reachable, unsupported_country, request_not_allowed, google_country:USA, country_list:HK, network: timeout. */
+  reason: z.string().optional(),
+  httpStatus: z.number().int().optional(),
+  /** The node's exit IP when checked; a different current IP makes the result stale. */
+  exitIp: z.string().optional(),
+  checkedAt: z.string(),
+});
+export type ExitPlatformCheck = z.infer<typeof ExitPlatformCheckSchema>;
+
+/** Where a node's account cap comes from: the pool default, no cap, or its own limit. */
+export const ClashCapacityModeSchema = z.enum(["default", "unlimited", "limit"]);
+export type ClashCapacityMode = z.infer<typeof ClashCapacityModeSchema>;
+
+/** `exit`: looked up through the node itself (Cloudflare trace); `name`: parsed from the node name. */
+export const ClashCountrySourceSchema = z.enum(["exit", "name"]);
+export type ClashCountrySource = z.infer<typeof ClashCountrySourceSchema>;
+
+/** Largest explicit per-node cap (clashpool.MaxNodeAccounts). */
+export const MAX_NODE_ACCOUNTS = 100_000;
+
+/** PATCH /api/v1/admin/clash/nodes/:id — any subset of the fields. */
+export const UpdateClashNodeRequestSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    /** Hidden nodes keep their bound accounts but leave lists, exit pickers and auto-assignment. */
+    hidden: z.boolean().optional(),
+    /** null = pool default, 0 = unlimited, N = at most N primary accounts on the node's exit IP. */
+    maxAccounts: z.number().int().min(0).max(MAX_NODE_ACCOUNTS).nullable().optional(),
+  })
+  .strict()
+  .refine((v) => v.enabled !== undefined || v.hidden !== undefined || v.maxAccounts !== undefined, {
+    message: "Send enabled, hidden and/or maxAccounts",
+  });
+export type UpdateClashNodeRequest = z.infer<typeof UpdateClashNodeRequestSchema>;
+
+/** POST /api/v1/admin/clash/nodes/platform-check — empty = every enabled node. */
+export const ClashPlatformCheckRequestSchema = z.object({
+  nodeIds: z.array(z.string().min(1)).max(200).default([]),
+});
+export type ClashPlatformCheckRequest = z.infer<typeof ClashPlatformCheckRequestSchema>;
+
+export const ClashPlatformCheckOutcomeSchema = z.object({
+  nodeId: z.string().min(1),
+  name: z.string(),
+  checks: z.array(ExitPlatformCheckSchema),
+  /** Set when the node was not checked: node_disabled, exit_drift_unconfirmed, node_inactive, cancelled. */
+  skipped: z.string().optional(),
+});
+export type ClashPlatformCheckOutcome = z.infer<typeof ClashPlatformCheckOutcomeSchema>;
 
 const Uint16ArraySchema = z.array(z.number().int().min(0).max(65535)).max(256);
 const Uint8ArraySchema = z.array(z.number().int().min(0).max(255)).max(64);

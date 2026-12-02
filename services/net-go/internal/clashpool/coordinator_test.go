@@ -118,6 +118,7 @@ proxies:
 		Stealth:              bridge,
 		AllowLoopbackServers: true,
 		Logger:               log.New(io.Discard, "", 0),
+		GeoTraceURLs:         []string{}, // exit-country lookups are covered in coordinator_exitintel_test.go
 	})
 
 	ctx := context.Background()

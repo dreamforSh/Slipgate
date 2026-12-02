@@ -2,14 +2,27 @@
 import { computed, nextTick, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import type { AccountExitBinding, ClashExitNode } from "@slipgate/contracts";
+import CountryFlag from "../../ui/CountryFlag.vue";
 import UiIcon from "../../ui/UiIcon.vue";
-import { compareNodes, matchesNode, nodeStatus, EMPTY_NODE_FILTER, type NodeSortKey } from "../clash/nodeFilters";
+import { countryName } from "../../../lib/countries";
+import PlatformBadges from "../clash/PlatformBadges.vue";
+import {
+  compareNodes,
+  matchesNode,
+  nodeCapLabel,
+  nodeCountries,
+  nodeStatus,
+  EMPTY_NODE_FILTER,
+  type NodeSortKey,
+} from "../clash/nodeFilters";
+import { PLATFORMS, PLATFORM_META } from "../clash/platforms";
 import { exitAvailability, isStaticExit, type ExitAvailability, type ExitPool } from "./exitPool";
 
 /**
  * Exit proxy picker for one account (sub2api-style proxy selector): a summary button that opens an
- * inline panel with search, scope chips (usable / Clash / static IP), sorting, per-node and bulk
- * latency checks, and the reason an exit cannot take the account. Inline rather than a popover so
+ * inline panel with search, scope chips (usable / Clash / static IP), country and AI-platform
+ * filters, sorting, per-node and bulk latency checks, and the reason an exit cannot take the
+ * account. Hidden nodes are left out (except the account's own). Inline rather than a popover so
  * it never gets clipped inside the scrolling account dialog.
  */
 const props = withDefaults(
@@ -34,6 +47,9 @@ const open = ref(false);
 const query = ref("");
 const scope = ref<Scope>("usable");
 const sort = ref<NodeSortKey>("recommended");
+const country = ref("all");
+/** "<platform>:available" or "all": only exits a platform is known to work through. */
+const platform = ref("all");
 const probing = ref<Set<string>>(new Set());
 const probeError = ref<string | null>(null);
 const searchInput = ref<HTMLInputElement | null>(null);
@@ -46,17 +62,22 @@ interface Row {
 }
 
 const rows = computed<Row[]>(() =>
-  props.pool.nodes.map((node) => {
-    const availability = exitAvailability(node, props.current);
-    return {
-      node,
-      availability,
-      // The account's current exit stays selectable even when it is no longer healthy.
-      selectable: availability === "ok" || node.nodeId === props.current?.nodeId,
-      isStatic: isStaticExit(node),
-    };
-  }),
+  props.pool.nodes
+    // Hidden exits never show up here, except the one the account uses or the form already picked.
+    .filter((node) => !node.hidden || node.nodeId === props.current?.nodeId || node.nodeId === props.modelValue)
+    .map((node) => {
+      const availability = exitAvailability(node, props.current);
+      return {
+        node,
+        availability,
+        // The account's current exit stays selectable even when it is no longer healthy.
+        selectable: availability === "ok" || node.nodeId === props.current?.nodeId,
+        isStatic: isStaticExit(node),
+      };
+    }),
 );
+
+const countryOptions = computed(() => nodeCountries(rows.value.map((r) => r.node)));
 
 const counts = computed(() => ({
   all: rows.value.length,
@@ -71,7 +92,13 @@ const shown = computed(() =>
       if (scope.value === "usable" && !r.selectable) return false;
       if (scope.value === "clash" && r.isStatic) return false;
       if (scope.value === "static" && !r.isStatic) return false;
-      return matchesNode(r.node, { ...EMPTY_NODE_FILTER, query: query.value });
+      return matchesNode(r.node, {
+        ...EMPTY_NODE_FILTER,
+        query: query.value,
+        country: country.value,
+        platform: platform.value,
+        visibility: "all",
+      });
     })
     .sort((a, b) => compareNodes(a.node, b.node, sort.value)),
 );
@@ -143,6 +170,7 @@ const SCOPES: Scope[] = ["usable", "all", "clash", "static"];
     >
       <template v-if="selected">
         <span class="h-2 w-2 shrink-0 rounded-full" :class="STATUS_DOT[nodeStatus(selected)]" />
+        <CountryFlag :code="selected.countryCode" :source="selected.countrySource" :size="12" />
         <span class="min-w-0 flex-1">
           <span class="block truncate text-sm text-fg">{{ selected.name }}</span>
           <span class="block truncate font-mono text-2xs text-fg-subtle">
@@ -182,10 +210,33 @@ const SCOPES: Scope[] = ["usable", "all", "clash", "static"];
           >
             {{ t(`accounts.exitPicker.scopes.${s}`) }} {{ counts[s] }}
           </button>
-          <select v-model="sort" class="ml-auto rounded-md border border-line bg-surface px-1.5 py-0.5 text-2xs text-fg-muted" :aria-label="t('clash.filters.sort')">
+          <select
+            v-if="countryOptions.length > 1"
+            v-model="country"
+            class="ml-auto max-w-[9rem] rounded-md border border-line bg-surface px-1.5 py-0.5 text-2xs text-fg-muted"
+            :aria-label="t('clash.filters.country')"
+          >
+            <option value="all">{{ t("clash.filters.allCountries") }}</option>
+            <option v-for="c in countryOptions" :key="c.code" :value="c.code">
+              {{ c.code === "unknown" ? t("clash.country.unknownCount", { n: c.count }) : `${countryName(c.code)} ${c.code} · ${c.count}` }}
+            </option>
+          </select>
+          <select
+            v-model="platform"
+            class="max-w-[8rem] rounded-md border border-line bg-surface px-1.5 py-0.5 text-2xs text-fg-muted"
+            :class="countryOptions.length > 1 ? '' : 'ml-auto'"
+            :aria-label="t('clash.filters.platform')"
+          >
+            <option value="all">{{ t("clash.filters.allPlatforms") }}</option>
+            <option v-for="p in PLATFORMS" :key="p" :value="`${p}:available`">
+              {{ t("clash.filters.platformState", { platform: PLATFORM_META[p].label, state: t("clash.platforms.states.available") }) }}
+            </option>
+          </select>
+          <select v-model="sort" class="rounded-md border border-line bg-surface px-1.5 py-0.5 text-2xs text-fg-muted" :aria-label="t('clash.filters.sort')">
             <option value="recommended">{{ t("clash.filters.sorts.recommended") }}</option>
             <option value="latency">{{ t("clash.filters.sorts.latency") }}</option>
             <option value="name">{{ t("clash.filters.sorts.name") }}</option>
+            <option value="country">{{ t("clash.filters.sorts.country") }}</option>
           </select>
           <button
             type="button"
@@ -232,6 +283,7 @@ const SCOPES: Scope[] = ["usable", "all", "clash", "static"];
             <span class="h-2 w-2 shrink-0 rounded-full" :class="STATUS_DOT[nodeStatus(r.node)]" />
             <span class="min-w-0 flex-1">
               <span class="flex items-center gap-1.5">
+                <CountryFlag :code="r.node.countryCode" :source="r.node.countrySource" :size="12" />
                 <span class="truncate text-sm text-fg">{{ r.node.name }}</span>
                 <span class="shrink-0 rounded bg-surface-2 px-1 text-[10px] font-medium uppercase text-fg-muted">
                   {{ r.isStatic ? t("accounts.exitPicker.static") : r.node.proxyType || "clash" }}
@@ -244,6 +296,7 @@ const SCOPES: Scope[] = ["usable", "all", "clash", "static"];
                 <span class="truncate">{{ r.node.exitIp || t("accounts.form.exit.unprobed") }}</span>
                 <span v-if="r.node.server" class="hidden truncate sm:inline">{{ r.node.server }}{{ r.node.serverPort ? `:${r.node.serverPort}` : "" }}</span>
               </span>
+              <PlatformBadges v-if="r.node.platformChecks?.length" :node="r.node" compact class="mt-1" />
               <span v-if="!r.selectable" class="mt-0.5 block text-2xs text-warning">
                 {{ t(`accounts.form.exit.reasons.${r.availability}`) }}
               </span>
@@ -253,7 +306,7 @@ const SCOPES: Scope[] = ["usable", "all", "clash", "static"];
                 {{ r.node.latencyMs > 0 ? `${r.node.latencyMs} ms` : "—" }}
               </span>
               <span class="block font-mono text-2xs tabular-nums text-fg-subtle" :title="t('accounts.exitPicker.occupancy')">
-                {{ r.node.boundAccounts }}/{{ r.node.maxAccounts }}
+                {{ r.node.boundAccounts }}/{{ nodeCapLabel(r.node) }}
               </span>
             </span>
             <button

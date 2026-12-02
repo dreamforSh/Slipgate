@@ -220,6 +220,21 @@ func (m *Manager) ProvisionSlot(spec Slot) (Slot, error) {
 			return Slot{}, ErrSharedSlotEgress
 		}
 	}
+	// Clash nodes may carry several accounts, so the slot also reserves its exit in the pool: the
+	// reservation fails while another primary account egresses there and afterwards keeps every
+	// other primary account off the exit (1-slot-1-egress across slots and plain bindings alike).
+	if m.pool != nil {
+		old, hadOld := m.slots[spec.ID]
+		if hadOld && old.ClashNodeID != "" {
+			m.pool.ReleaseExclusive(old.ClashNodeID, old.AccountID)
+		}
+		if err := m.pool.ReserveExclusive(spec.ClashNodeID, spec.AccountID); err != nil {
+			if hadOld && old.ClashNodeID != "" {
+				m.pool.RestoreExclusive(old.ClashNodeID, old.AccountID)
+			}
+			return Slot{}, fmt.Errorf("%w: %w", ErrSharedSlotEgress, err)
+		}
+	}
 
 	if spec.MaxSubagents == 0 {
 		spec.MaxSubagents = 20
@@ -284,6 +299,9 @@ func (m *Manager) UpsertRestoredSlot(s Slot) {
 	m.slots[s.ID] = cloneSlot(s)
 	if s.ClashNodeID != "" {
 		m.usedNodes[s.ClashNodeID] = s.ID
+		if m.pool != nil {
+			m.pool.RestoreExclusive(s.ClashNodeID, s.AccountID)
+		}
 	}
 	if s.ExitIP != "" {
 		m.usedExitIPs[s.ExitIP] = s.ID
@@ -389,6 +407,9 @@ func (m *Manager) DeleteSlot(slotID string) error {
 	}
 	if s.ExitIP != "" && m.usedExitIPs[s.ExitIP] == slotID {
 		delete(m.usedExitIPs, s.ExitIP)
+	}
+	if m.pool != nil && s.ClashNodeID != "" {
+		m.pool.ReleaseExclusive(s.ClashNodeID, s.AccountID)
 	}
 	delete(m.slots, slotID)
 	return nil

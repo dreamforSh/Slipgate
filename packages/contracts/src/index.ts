@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ClashCapacityModeSchema, ClashCountrySourceSchema, ExitPlatformCheckSchema } from "./clash.ts";
 import { ProviderSchema } from "./pool.ts";
 import { ClusterNodeSchema, VmMigrationJobSchema, VmRuntimeProfileSchema } from "./vm.ts";
 
@@ -74,14 +75,32 @@ export const ClashExitNodeSchema = z.object({
   latencyMs: z.number().int().nonnegative(),
   healthStatus: ExitHealthStatusSchema,
   driftUnconfirmed: z.boolean(),
+  /** Every account bound to this node, shadow followers included. */
   boundAccounts: z.number().int().nonnegative(),
-  maxAccounts: z.number().int().positive(),
+  /** Effective cap on primary accounts sharing this node's exit IP; 0 = unlimited. */
+  maxAccounts: z.number().int().nonnegative(),
+  /** Where maxAccounts comes from (absent on older slipgate-net = pool default). */
+  capacityMode: ClashCapacityModeSchema.optional(),
+  /** Primary accounts egressing via this exit IP across all nodes (what the cap limits). */
+  exitAccounts: z.number().int().nonnegative().optional(),
+  /** Primary accounts the node can still take; -1 = unlimited. */
+  freeSlots: z.number().int().min(-1).optional(),
+  /** Account whose VM slot holds this exit exclusively. */
+  reservedBy: z.string().optional(),
+  /** Hidden from lists, exit pickers and auto-assignment; bound accounts keep routing. */
+  hidden: z.boolean().optional(),
   proxyType: z.string().optional(),
   server: z.string().optional(),
   serverPort: z.number().int().optional(),
   enabled: z.boolean().optional(),
   lastProbedAtIso: z.string().optional(),
   lastError: z.string().optional(),
+  /** ISO 3166-1 alpha-2 exit country (absent = unknown), from countrySource. */
+  countryCode: z.string().optional(),
+  countrySource: ClashCountrySourceSchema.optional(),
+  countryCheckedAtIso: z.string().optional(),
+  /** Latest availability per AI platform through this exit. */
+  platformChecks: z.array(ExitPlatformCheckSchema).optional(),
 });
 export type ClashExitNode = z.infer<typeof ClashExitNodeSchema>;
 

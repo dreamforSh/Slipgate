@@ -892,8 +892,10 @@ onBeforeUnmount(() => {
           <FormField :label="t('vms.provision.egress')">
             <UiSelect v-model="provClashNodeId" class="select">
               <option value="">{{ t("vms.provision.egressAuto") }}</option>
-              <option v-for="cn in clashNodes" :key="cn.nodeId" :value="cn.nodeId">
-                {{
+              <!-- Hidden exits stay out of new provisioning (unless already picked). -->
+              <option v-for="cn in clashNodes.filter((n) => !n.hidden || n.nodeId === provClashNodeId)" :key="cn.nodeId" :value="cn.nodeId">
+                {{ cn.countryCode ? `[${cn.countryCode}] ` : ""
+                }}{{
                   t("vms.provision.egressOption", {
                     name: cn.name,
                     ip: cn.exitIp || t("vms.provision.exitIpUnknown"),

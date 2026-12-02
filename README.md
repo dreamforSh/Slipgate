@@ -6,7 +6,7 @@
 
 | 层级 | 模块 | 技术选型 | 职责 |
 | :--- | :--- | :--- | :--- |
-| **L1 网络与监管层** | [`services/net-go`](services/net-go) | Go 1.27 + mihomo + uTLS | 统一 `:8080` 边缘入口（H1/H2C/WS）、单服务进程监管器、Clash 1 槽 1 IP 独立出口池、VM 硬件指纹与 SSH KVM 集群调度 |
+| **L1 网络与监管层** | [`services/net-go`](services/net-go) | Go 1.27 + mihomo + uTLS | 统一 `:8080` 边缘入口（H1/H2C/WS）、单服务进程监管器、Clash 出口池（按节点容量共用、VM 槽独占出口、出口地区与 AI 平台可用性检测）、VM 硬件指纹与 SSH KVM 集群调度 |
 | **L2 核心引擎层** | [`services/core-zig`](services/core-zig) | Zig 0.14 + Arena + i128 | 零 GC 宿主路由与进槽前风控（`slipgate-core`）、i128 复式账本、5h/7d 窗口与客机内原生守护进程（`slipgate-guestd`） |
 | **L3 业务中间件** | [`services/bff-ts`](services/bff-ts) | Bun + TypeScript + Hono + Zod | Vue 控制台 BFF、IAM/Passkey/OAuth2、VM 种子/遥测/风控审计聚合、支付回调 Outbox 与 TS 插件宿主 |
 | **L4 前端控制台** | [`apps/web-vue`](apps/web-vue) | Vue 3.5 + Vite 6 + TailwindCSS + Pinia | 用户工作台、Clash 出口拓扑、VM 拟真槽舰队看板与进槽前风控面板 |

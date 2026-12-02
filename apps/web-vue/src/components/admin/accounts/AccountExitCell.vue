@@ -2,7 +2,9 @@
 import { computed } from "vue";
 import { useI18n } from "vue-i18n";
 import type { AccountExitBinding, ClashExitNode, ExecutionMode } from "@slipgate/contracts";
+import CountryFlag from "../../ui/CountryFlag.vue";
 import UiIcon from "../../ui/UiIcon.vue";
+import { countryName } from "../../../lib/countries";
 import { isStaticExit, modeUsesExit } from "./exitPool";
 
 /**
@@ -66,8 +68,9 @@ const title = computed(() => {
     default: {
       const n = props.node!;
       const where = n.server ? `${n.proxyType ? `${n.proxyType.toUpperCase()} ` : ""}${n.server}${n.serverPort ? `:${n.serverPort}` : ""}` : "";
+      const country = n.countryCode ? `${countryName(n.countryCode)} (${n.countryCode})` : "";
       const note = modeUsesExit(props.mode) ? "" : t("accounts.exit.directBoundHint");
-      return [n.name, where, detail.value, problem.value, note].filter(Boolean).join("\n");
+      return [n.name, where, country, detail.value, problem.value, note].filter(Boolean).join("\n");
     }
   }
 });
@@ -89,6 +92,7 @@ const title = computed(() => {
       <!-- Inline (cards): the name keeps up to 60% of the row, the IP / latency shrink first -->
       <span class="flex min-w-0 items-center gap-1.5" :class="inline ? 'max-w-[60%] shrink-0' : 'text-xs'">
         <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="problem ? HEALTH_DOT[node.healthStatus] ?? 'bg-warning' : 'bg-success'" />
+        <CountryFlag :code="node.countryCode" :source="node.countrySource" :size="11" />
         <span class="truncate font-medium text-fg">{{ node.name }}</span>
         <span
           v-if="isStaticExit(node)"
